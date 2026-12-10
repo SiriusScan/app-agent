@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -279,4 +280,330 @@ func writeSyncFixture(t *testing.T, directory, name string, data []byte) {
 	if err := os.WriteFile(fullPath, data, 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestGitHubSyncManagerClonesAndPicksUpNewCommit(t *testing.T) {
+	upstream, work := initUpstreamTemplateRepo(t, map[string]string{
+		"a.yaml": fixtureTemplate("ALPHA"),
+	})
+	commit1 := gitRevParse(t, work, "HEAD")
+
+	storage := newStatefulFixtureCatalog()
+	checkoutDir := filepath.Join(t.TempDir(), "checkout")
+	manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), checkoutDir, upstream, "main")
+
+	summary1, err := manager.Sync(context.Background(), "fixture")
+	if err != nil {
+		t.Fatalf("initial sync failed: %v", err)
+	}
+	if summary1.OldCommit != "" || summary1.NewCommit != commit1 || summary1.TemplatesImported != 1 || !summary1.Changed {
+		t.Fatalf("unexpected initial summary: %+v (want new=%s)", summary1, commit1)
+	}
+	if storage.contents["ALPHA"] != fixtureTemplate("ALPHA") {
+		t.Fatalf("expected ALPHA stored in catalog, got %+v", storage.contents)
+	}
+
+	// Second sync with no upstream changes should report Changed == false.
+	summary2, err := manager.Sync(context.Background(), "fixture")
+	if err != nil {
+		t.Fatalf("second sync failed: %v", err)
+	}
+	if summary2.OldCommit != commit1 || summary2.NewCommit != commit1 || summary2.TemplatesImported != 1 || summary2.Changed {
+		t.Fatalf("expected unchanged summary, got %+v", summary2)
+	}
+
+	// Push a new template commit upstream and sync again.
+	commitTemplateRepoFiles(t, work, map[string]string{
+		"a.yaml": fixtureTemplate("ALPHA"),
+		"b.yaml": fixtureTemplate("BETA"),
+	}, "add beta template")
+	runTestGit(t, work, "push", "origin", "main")
+	commit2 := gitRevParse(t, work, "HEAD")
+
+	summary3, err := manager.Sync(context.Background(), "fixture")
+	if err != nil {
+		t.Fatalf("third sync failed: %v", err)
+	}
+	if summary3.OldCommit != commit1 || summary3.NewCommit != commit2 || summary3.TemplatesImported != 2 || !summary3.Changed {
+		t.Fatalf("unexpected updated summary: %+v (want %s -> %s)", summary3, commit1, commit2)
+	}
+	if storage.contents["BETA"] != fixtureTemplate("BETA") {
+		t.Fatalf("expected BETA stored in catalog, got %+v", storage.contents)
+	}
+}
+
+func TestGitHubSyncManagerRecoversFromNonFastForwardDetachedAndDirty(t *testing.T) {
+	t.Run("force push upstream", func(t *testing.T) {
+		upstream, work := initUpstreamTemplateRepo(t, map[string]string{
+			"a.yaml": fixtureTemplate("FIRST"),
+		})
+		storage := newStatefulFixtureCatalog()
+		checkoutDir := filepath.Join(t.TempDir(), "checkout")
+		manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), checkoutDir, upstream, "main")
+
+		if _, err := manager.Sync(context.Background(), "fixture"); err != nil {
+			t.Fatalf("initial sync failed: %v", err)
+		}
+		oldCommit := gitRevParse(t, checkoutDir, "HEAD")
+
+		// Rewrite upstream history and force-push.
+		writeTemplateRepoContents(t, work, map[string]string{
+			"a.yaml": fixtureTemplate("FIRST"),
+			"b.yaml": fixtureTemplate("REWRITTEN"),
+		})
+		runTestGit(t, work, "add", "-A")
+		runTestGit(t, work, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--amend", "-m", "force-pushed history")
+		runTestGit(t, work, "push", "--force", "origin", "main")
+		forcedCommit := gitRevParse(t, work, "HEAD")
+
+		summary, err := manager.Sync(context.Background(), "fixture")
+		if err != nil {
+			t.Fatalf("sync after force-push failed: %v", err)
+		}
+		if summary.OldCommit != oldCommit || summary.NewCommit != forcedCommit || !summary.Changed || summary.TemplatesImported != 2 {
+			t.Fatalf("unexpected recovery summary: %+v (want %s -> %s)", summary, oldCommit, forcedCommit)
+		}
+		if storage.contents["REWRITTEN"] != fixtureTemplate("REWRITTEN") {
+			t.Fatalf("expected REWRITTEN template after force-push recovery, got %+v", storage.contents)
+		}
+	})
+
+	t.Run("detached HEAD", func(t *testing.T) {
+		upstream, work := initUpstreamTemplateRepo(t, map[string]string{
+			"a.yaml": fixtureTemplate("FIRST"),
+		})
+		storage := newStatefulFixtureCatalog()
+		checkoutDir := filepath.Join(t.TempDir(), "checkout")
+		manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), checkoutDir, upstream, "main")
+
+		if _, err := manager.Sync(context.Background(), "fixture"); err != nil {
+			t.Fatalf("initial sync failed: %v", err)
+		}
+		// Detach HEAD in local checkout.
+		runTestGit(t, checkoutDir, "checkout", "--detach", "HEAD")
+
+		commitTemplateRepoFiles(t, work, map[string]string{
+			"a.yaml": fixtureTemplate("FIRST"),
+			"b.yaml": fixtureTemplate("DETACHED_RECOVERED"),
+		}, "second commit")
+		runTestGit(t, work, "push", "origin", "main")
+		targetCommit := gitRevParse(t, work, "HEAD")
+
+		summary, err := manager.Sync(context.Background(), "fixture")
+		if err != nil {
+			t.Fatalf("sync from detached HEAD failed: %v", err)
+		}
+		if summary.NewCommit != targetCommit || !summary.Changed {
+			t.Fatalf("unexpected summary after detached recovery: %+v", summary)
+		}
+		branch := strings.TrimSpace(runTestGit(t, checkoutDir, "symbolic-ref", "--short", "HEAD"))
+		if branch != "main" {
+			t.Fatalf("expected HEAD re-attached to main, got %q", branch)
+		}
+	})
+
+	t.Run("local tracked and untracked modifications", func(t *testing.T) {
+		upstream, work := initUpstreamTemplateRepo(t, map[string]string{
+			"a.yaml": fixtureTemplate("FIRST"),
+		})
+		storage := newStatefulFixtureCatalog()
+		checkoutDir := filepath.Join(t.TempDir(), "checkout")
+		manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), checkoutDir, upstream, "main")
+
+		if _, err := manager.Sync(context.Background(), "fixture"); err != nil {
+			t.Fatalf("initial sync failed: %v", err)
+		}
+
+		// Corrupt tracked template and drop an unlisted untracked YAML file in templates/.
+		writeSyncFixture(t, checkoutDir, "templates/a.yaml", []byte("corrupted: [invalid"))
+		writeSyncFixture(t, checkoutDir, "templates/unlisted.yaml", []byte(fixtureTemplate("STRAY")))
+
+		summary, err := manager.Sync(context.Background(), "fixture")
+		if err != nil {
+			t.Fatalf("sync with dirty local working tree failed: %v", err)
+		}
+		if summary.NewCommit != gitRevParse(t, work, "HEAD") {
+			t.Fatalf("unexpected commit after dirty recovery: %+v", summary)
+		}
+		if _, err := os.Stat(filepath.Join(checkoutDir, "templates", "unlisted.yaml")); !os.IsNotExist(err) {
+			t.Fatalf("expected untracked stray file to be cleaned, stat err=%v", err)
+		}
+	})
+}
+
+func TestGitHubSyncManagerOfflineFetchKeepsExistingTemplates(t *testing.T) {
+	upstream, _ := initUpstreamTemplateRepo(t, map[string]string{
+		"a.yaml": fixtureTemplate("EXISTING"),
+	})
+	storage := newStatefulFixtureCatalog()
+	checkoutDir := filepath.Join(t.TempDir(), "checkout")
+	manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), checkoutDir, upstream, "main")
+
+	if _, err := manager.Sync(context.Background(), "fixture"); err != nil {
+		t.Fatalf("initial sync failed: %v", err)
+	}
+	lastGood := manager.GetLastSyncTime()
+
+	// Remove the upstream repository to simulate an offline/unreachable remote.
+	if err := os.RemoveAll(upstream); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := manager.Sync(context.Background(), "fixture")
+	if !errors.Is(err, ErrRepositoryFetch) {
+		t.Fatalf("expected ErrRepositoryFetch when offline, got %v", err)
+	}
+	if storage.contents["EXISTING"] != fixtureTemplate("EXISTING") {
+		t.Fatalf("existing template was lost on offline fetch: %+v", storage.contents)
+	}
+	if !manager.GetLastSyncTime().Equal(lastGood) {
+		t.Fatalf("lastSync changed after failed fetch: got %v, want %v", manager.GetLastSyncTime(), lastGood)
+	}
+}
+
+func TestWithEnvOverridesExistingKey(t *testing.T) {
+	env := withEnv([]string{"PATH=/usr/bin", "GIT_TERMINAL_PROMPT=1", "HOME=/tmp"}, "GIT_TERMINAL_PROMPT", "0")
+	count := 0
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "GIT_TERMINAL_PROMPT=") {
+			count++
+			if entry != "GIT_TERMINAL_PROMPT=0" {
+				t.Fatalf("unexpected entry %q", entry)
+			}
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected exactly one GIT_TERMINAL_PROMPT entry, got %d in %v", count, env)
+	}
+}
+
+func TestGitHubSyncManagerHonorsCancelledContext(t *testing.T) {
+	upstream, _ := initUpstreamTemplateRepo(t, map[string]string{
+		"a.yaml": fixtureTemplate("ALPHA"),
+	})
+	storage := newStatefulFixtureCatalog()
+	checkoutDir := filepath.Join(t.TempDir(), "checkout")
+	manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), checkoutDir, upstream, "main")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := manager.Sync(ctx, "fixture")
+	if err == nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled error, got %v", err)
+	}
+}
+
+type statefulFixtureCatalog struct {
+	metadata map[string]*TemplateInfo
+	manifest TemplateManifest
+	contents map[string]string
+}
+
+func newStatefulFixtureCatalog() *statefulFixtureCatalog {
+	return &statefulFixtureCatalog{
+		metadata: make(map[string]*TemplateInfo),
+		contents: make(map[string]string),
+	}
+}
+
+func (s *statefulFixtureCatalog) GetTemplateMetadataSnapshot(_ context.Context, id string) (*TemplateInfo, string, error) {
+	meta := s.metadata[id]
+	if meta == nil {
+		return nil, "", nil
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return nil, "", err
+	}
+	cp := *meta
+	return &cp, string(raw), nil
+}
+
+func (s *statefulFixtureCatalog) GetTemplateManifest(_ context.Context) (*TemplateManifest, error) {
+	cp := s.manifest
+	return &cp, nil
+}
+
+func (s *statefulFixtureCatalog) StoreRepositoryTemplate(_ context.Context, def *types.Template, content []byte, repoID, _ string) error {
+	s.contents[def.ID] = string(content)
+	sum := sha256.Sum256(content)
+	s.metadata[def.ID] = &TemplateInfo{
+		ID:       def.ID,
+		Version:  def.Info.Version,
+		Checksum: fmt.Sprintf("sha256:%x", sum),
+		Severity: string(def.Info.Severity),
+		Author:   def.Info.Author,
+		Metadata: map[string]string{"repository_id": repoID},
+	}
+	return nil
+}
+
+func (s *statefulFixtureCatalog) UpdateTemplateManifest(_ context.Context, manifest *TemplateManifest) error {
+	s.manifest = *manifest
+	return nil
+}
+
+func initUpstreamTemplateRepo(t *testing.T, files map[string]string) (upstreamPath, workPath string) {
+	t.Helper()
+	root := t.TempDir()
+	upstreamPath = filepath.Join(root, "upstream.git")
+	workPath = filepath.Join(root, "work")
+
+	runTestGit(t, root, "init", "--bare", "--initial-branch=main", upstreamPath)
+	runTestGit(t, root, "clone", upstreamPath, workPath)
+	runTestGit(t, workPath, "checkout", "-B", "main")
+	commitTemplateRepoFiles(t, workPath, files, "initial commit")
+	runTestGit(t, workPath, "push", "-u", "origin", "main")
+	return upstreamPath, workPath
+}
+
+func writeTemplateRepoContents(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	// Clear existing templates directory so removed files don't linger.
+	if err := os.RemoveAll(filepath.Join(dir, "templates")); err != nil {
+		t.Fatal(err)
+	}
+	writeSyncFixture(t, dir, "repository-manifest.json", []byte(`{"version":"fixture-version"}`))
+
+	templates := make(map[string]repository.ManifestEntry, len(files))
+	for name, content := range files {
+		data := []byte(content)
+		size := int64(len(data))
+		id, _, _ := strings.Cut(strings.TrimPrefix(content, "id: "), "\n")
+		templates[name] = repository.ManifestEntry{
+			ID: id, Checksum: fmt.Sprintf("sha256:%x", sha256.Sum256(data)), Size: &size,
+			DetectionType: "file-content", Severity: "low",
+		}
+		writeSyncFixture(t, dir, "templates/"+name, data)
+	}
+	manifest, err := json.Marshal(map[string]any{"format_version": 2, "templates": templates})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSyncFixture(t, dir, "templates/manifest.json", manifest)
+}
+
+func commitTemplateRepoFiles(t *testing.T, dir string, files map[string]string, msg string) {
+	t.Helper()
+	writeTemplateRepoContents(t, dir, files)
+	runTestGit(t, dir, "add", "-A")
+	runTestGit(t, dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", msg)
+}
+
+func gitRevParse(t *testing.T, dir, ref string) string {
+	t.Helper()
+	return strings.TrimSpace(runTestGit(t, dir, "rev-parse", ref))
+}
+
+func runTestGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = withEnv(os.Environ(), "GIT_TERMINAL_PROMPT", "0")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed in %s: %s (%v)", args, dir, string(out), err)
+	}
+	return string(out)
 }
