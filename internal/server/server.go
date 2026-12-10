@@ -123,6 +123,9 @@ type Server struct {
 	syncQueueProcessor    *TemplateSyncQueueProcessor
 	engineCommandConsumer *EngineCommandQueueProcessor
 	valkeyClient          valkey.Client
+	syncCtx               context.Context
+	syncCancel            context.CancelFunc
+	periodicSyncDone      <-chan struct{}
 
 	// KVStore for agent token authentication
 	kvStore goapistore.KVStore
@@ -170,6 +173,8 @@ func NewServer(cfg *config.ServerConfig, logger *zap.Logger) (*Server, error) {
 			zap.Error(err))
 	}
 
+	syncCtx, syncCancel := context.WithCancel(context.Background())
+
 	// Create server instance first
 	server := &Server{
 		logger:          logger,
@@ -181,6 +186,8 @@ func NewServer(cfg *config.ServerConfig, logger *zap.Logger) (*Server, error) {
 		valkeyClient:    valkeyClient,
 		pendingCommands: make(map[string]string),
 		kvStore:         kvStore,
+		syncCtx:         syncCtx,
+		syncCancel:      syncCancel,
 	}
 
 	// Initialize template manager with server reference
@@ -238,9 +245,10 @@ func NewServer(cfg *config.ServerConfig, logger *zap.Logger) (*Server, error) {
 			logger.Info("engine.commands consumer started")
 		}
 
-		// Perform initial sync of all repositories
+		// Perform initial sync of all repositories (startup behavior unchanged;
+		// tied to server lifecycle context so Stop cancels in-flight git work).
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			ctx, cancel := context.WithTimeout(server.syncCtx, 10*time.Minute)
 			defer cancel()
 
 			logger.Info("Performing initial repository sync")
@@ -250,6 +258,9 @@ func NewServer(cfg *config.ServerConfig, logger *zap.Logger) (*Server, error) {
 				logger.Info("Initial repository sync completed successfully")
 			}
 		}()
+
+		// Start periodic repository sync if enabled by configuration.
+		server.startPeriodicRepositorySync()
 	} else {
 		logger.Warn("ValKey client not available, repository management disabled")
 	}
@@ -981,9 +992,22 @@ func (s *Server) Stop() {
 		s.queueCancel()
 	}
 
+	// Stop periodic and startup repository syncs
+	if s.syncCancel != nil {
+		s.syncCancel()
+	}
+	if s.periodicSyncDone != nil {
+		<-s.periodicSyncDone
+	}
+
 	// Stop sync queue processor
 	if s.syncQueueProcessor != nil {
 		s.syncQueueProcessor.Stop()
+	}
+
+	// Stop legacy engine.commands consumer
+	if s.engineCommandConsumer != nil {
+		s.engineCommandConsumer.Stop()
 	}
 
 	// Stop the gRPC server
@@ -1524,39 +1548,27 @@ func base64Encode(data []byte) string {
 	return base64.StdEncoding.EncodeToString(data)
 }
 
-// startTemplateSync is deprecated - now using repository-based sync via RabbitMQ
-// The new system uses RepositoryManager which syncs multiple repositories based on
-// messages received from the agent.template.sync.jobs queue.
-// This provides better control and allows scheduled syncs managed by the UI.
-/*
-func (s *Server) startTemplateSync() {
-	s.logger.Info("Starting periodic template sync")
-
-	ticker := time.NewTicker(s.templateManager.config.SyncInterval)
-	defer ticker.Stop()
-
-	// Perform initial sync
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	if err := s.templateManager.SyncFromGitHub(ctx); err != nil {
-		s.logger.Error("Initial template sync failed", zap.Error(err))
-	} else {
-		s.logger.Info("Initial template sync completed successfully")
+// startPeriodicRepositorySync starts the periodic repository sync loop when
+// enabled by AGENT_TEMPLATE_AUTO_SYNC and AGENT_TEMPLATE_SYNC_INTERVAL.
+func (s *Server) startPeriodicRepositorySync() bool {
+	if s.repositoryManager == nil {
+		return false
+	}
+	if s.syncCtx == nil {
+		s.syncCtx, s.syncCancel = context.WithCancel(context.Background())
 	}
 
-	// Periodic sync
-	for {
-		select {
-		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-			if err := s.templateManager.SyncFromGitHub(ctx); err != nil {
-				s.logger.Error("Periodic template sync failed", zap.Error(err))
-			} else {
-				s.logger.Info("Periodic template sync completed successfully")
-			}
-			cancel()
-		}
+	interval, enabled, warn := s.config.TemplateSyncSchedule()
+	if warn != "" {
+		s.logger.Warn(warn)
 	}
+	if !enabled || interval <= 0 {
+		s.logger.Info("Periodic template repository sync disabled",
+			zap.Bool("auto_sync", enabled),
+			zap.Duration("interval", interval))
+		return false
+	}
+
+	s.periodicSyncDone = s.repositoryManager.StartPeriodicSync(s.syncCtx, interval)
+	return true
 }
-*/
