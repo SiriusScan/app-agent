@@ -7,7 +7,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
+
+// DefaultTemplateSyncInterval is the default interval between periodic agent-template repository syncs.
+const DefaultTemplateSyncInterval = time.Hour
 
 // ServerConfig holds configuration for the server
 type ServerConfig struct {
@@ -16,6 +20,8 @@ type ServerConfig struct {
 	GRPCTransport        string // tls (default) or insecure-loopback (local development only)
 	TLSCertFile          string // PEM server certificate chain
 	TLSKeyFile           string // PEM server private key
+	TemplateSyncInterval string // Periodic template repository sync interval (Go duration; default 1h; 0 disables)
+	TemplateAutoSync     string // Periodic template repository auto-sync toggle ("false" disables for air-gapped installs)
 }
 
 // AgentConfig holds configuration for the agent
@@ -48,7 +54,59 @@ func LoadServerConfig() *ServerConfig {
 		GRPCTransport:        os.Getenv("GRPC_TRANSPORT"),
 		TLSCertFile:          os.Getenv("GRPC_TLS_CERT_FILE"),
 		TLSKeyFile:           os.Getenv("GRPC_TLS_KEY_FILE"),
+		TemplateSyncInterval: os.Getenv("AGENT_TEMPLATE_SYNC_INTERVAL"),
+		TemplateAutoSync:     os.Getenv("AGENT_TEMPLATE_AUTO_SYNC"),
 	}
+}
+
+// TemplateSyncSchedule resolves the periodic template repository sync schedule
+// from ServerConfig fields, falling back to AGENT_TEMPLATE_AUTO_SYNC and
+// AGENT_TEMPLATE_SYNC_INTERVAL environment variables when unset on the struct.
+// Returns the effective interval, whether periodic sync is enabled, and an
+// optional warning message when an invalid value fell back to a safe default.
+func (c *ServerConfig) TemplateSyncSchedule() (time.Duration, bool, string) {
+	var autoSyncRaw, intervalRaw string
+	if c != nil {
+		autoSyncRaw = c.TemplateAutoSync
+		intervalRaw = c.TemplateSyncInterval
+	}
+	if autoSyncRaw == "" {
+		autoSyncRaw = os.Getenv("AGENT_TEMPLATE_AUTO_SYNC")
+	}
+	if intervalRaw == "" {
+		intervalRaw = os.Getenv("AGENT_TEMPLATE_SYNC_INTERVAL")
+	}
+
+	var warnings []string
+
+	if trimmed := strings.TrimSpace(autoSyncRaw); trimmed != "" {
+		enabled, err := strconv.ParseBool(trimmed)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("invalid AGENT_TEMPLATE_AUTO_SYNC %q, defaulting to true", autoSyncRaw))
+		} else if !enabled {
+			return 0, false, strings.Join(warnings, "; ")
+		}
+	}
+
+	trimmedInterval := strings.TrimSpace(intervalRaw)
+	if trimmedInterval == "" {
+		return DefaultTemplateSyncInterval, true, strings.Join(warnings, "; ")
+	}
+
+	interval, err := time.ParseDuration(trimmedInterval)
+	if err != nil {
+		warnings = append(warnings, fmt.Sprintf("invalid AGENT_TEMPLATE_SYNC_INTERVAL %q, defaulting to %s", intervalRaw, DefaultTemplateSyncInterval))
+		return DefaultTemplateSyncInterval, true, strings.Join(warnings, "; ")
+	}
+	if interval == 0 {
+		return 0, false, strings.Join(warnings, "; ")
+	}
+	if interval < 0 {
+		warnings = append(warnings, fmt.Sprintf("negative AGENT_TEMPLATE_SYNC_INTERVAL %q, disabling periodic sync", intervalRaw))
+		return 0, false, strings.Join(warnings, "; ")
+	}
+
+	return interval, true, strings.Join(warnings, "; ")
 }
 
 // LoadAgentConfig loads agent configuration from environment variables
