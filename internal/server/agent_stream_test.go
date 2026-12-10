@@ -76,7 +76,7 @@ func TestConnectStreamSendsWelcomeBeforeEnrollment(t *testing.T) {
 			}
 		}
 	}
-	go srv.ConnectStream(stream)
+	go func() { _ = srv.ConnectStream(stream) }()
 	awaitTestValue(t, welcomeStarted)
 
 	// Both a direct command and a repository notification run while the
@@ -136,7 +136,7 @@ func TestReconnectKeepsSendSlotBoundToOriginalStream(t *testing.T) {
 	awaitTestValue(t, started)
 
 	newStream := newChannelAgentStream(t.Context(), token)
-	go srv.ConnectStream(newStream)
+	go func() { _ = srv.ConnectStream(newStream) }()
 	awaitTestValue(t, newStream.recvLoop)
 	awaitTestValue(t, newStream.frames)
 	if err := srv.SendCommandToAgentContext(t.Context(), "fixture", "new-stream"); err != nil {
@@ -158,7 +158,7 @@ func TestReconnectKeepsSendSlotBoundToOriginalStream(t *testing.T) {
 		t.Fatalf("unexpected frame on old stream: %q", got)
 	}
 	cancelOld()
-	awaitTestValue(t, oldDone)
+	_ = awaitTestValue(t, oldDone)
 	if err := srv.SendCommandToAgentContext(t.Context(), "fixture", "after-old-disconnect"); err != nil {
 		t.Fatalf("old disconnect removed the new stream: %v", err)
 	}
@@ -217,7 +217,7 @@ func TestServerStopForcesDrainOfLiveConnectStream(t *testing.T) {
 	pb.RegisterHelloServiceServer(srv.server, srv)
 	listener := bufconn.Listen(1024 * 1024)
 	t.Cleanup(srv.server.Stop)
-	go srv.server.Serve(listener)
+	go func() { _ = srv.server.Serve(listener) }()
 
 	client, err := grpc.NewClient("passthrough:///bufnet",
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
