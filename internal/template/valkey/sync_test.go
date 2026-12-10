@@ -925,3 +925,131 @@ func runTestGit(t *testing.T, dir string, args ...string) string {
 	}
 	return string(out)
 }
+
+func TestCheckoutWithExternalCoreWorktreeIsReplacedWithoutMutatingOutsideDirectory(t *testing.T) {
+	upstream, _ := initUpstreamTemplateRepo(t, map[string]string{"a.yaml": fixtureTemplate("ALPHA")})
+	root := t.TempDir()
+	checkout := filepath.Join(root, "repo")
+	outside := t.TempDir()
+	marker := filepath.Join(outside, "keep.txt")
+	writeSyncFixture(t, outside, "keep.txt", []byte("outside worktree"))
+	catalog := newStatefulFixtureCatalog()
+	manager := NewGitHubSyncManagerWithCatalog(catalog, zap.NewNop(), checkout, "file://"+upstream, "main")
+	manager.SetReposRoot(root)
+	if _, err := manager.Sync(t.Context(), "repo"); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, checkout, "config", "core.worktree", outside)
+	if manager.isOwnedCheckout(t.Context(), checkout) {
+		t.Fatal("checkout pointing at an outside worktree was accepted")
+	}
+	if _, err := manager.Sync(t.Context(), "repo"); err != nil {
+		t.Fatalf("could not replace redirected checkout: %v", err)
+	}
+	if !manager.isOwnedCheckout(t.Context(), checkout) {
+		t.Fatal("fresh checkout is not owned")
+	}
+	entries, err := os.ReadDir(outside)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "keep.txt" {
+		t.Fatalf("outside worktree changed: %v, %v", entries, err)
+	}
+	if contents, err := os.ReadFile(marker); err != nil || string(contents) != "outside worktree" {
+		t.Fatalf("outside marker changed: %q, %v", contents, err)
+	}
+}
+
+func TestRunGitIgnoresInheritedRepositoryPaths(t *testing.T) {
+	upstream, work := initUpstreamTemplateRepo(t, map[string]string{"a.yaml": fixtureTemplate("ALPHA")})
+	expected := gitRevParse(t, work, "HEAD")
+	outside := t.TempDir()
+	for _, key := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"} {
+		t.Setenv(key, filepath.Join(outside, key))
+	}
+	manager := NewGitHubSyncManagerWithCatalog(newStatefulFixtureCatalog(), zap.NewNop(), work, "file://"+upstream, "main")
+	if got, err := manager.revParse(t.Context(), work, "HEAD"); err != nil || got != expected {
+		t.Fatalf("inherited Git environment redirected HEAD: %q, %v", got, err)
+	}
+	if output, err := manager.runGit(t.Context(), work, work, "status", "--porcelain"); err != nil || len(output) != 0 {
+		t.Fatalf("inherited Git environment redirected worktree or index: %s, %v", output, err)
+	}
+	entries, err := os.ReadDir(outside)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("Git touched inherited paths: %v, %v", entries, err)
+	}
+}
+
+func TestDeletedBranchCannotBeShadowedByTag(t *testing.T) {
+	upstream, work := initUpstreamTemplateRepo(t, map[string]string{"a.yaml": fixtureTemplate("ALPHA")})
+	root := t.TempDir()
+	catalog := newStatefulFixtureCatalog()
+	existingPath := filepath.Join(root, "existing")
+	origin := "file://" + upstream
+	existing := NewGitHubSyncManagerWithCatalog(catalog, zap.NewNop(), existingPath, origin, "main")
+	before, err := existing.Sync(t.Context(), "existing")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runTestGit(t, work, "checkout", "-b", "tag-source")
+	commitTemplateRepoFiles(t, work, map[string]string{"b.yaml": fixtureTemplate("TAG")}, "tag-only contents")
+	runTestGit(t, work, "tag", "main")
+	runTestGit(t, work, "push", "origin", "refs/tags/main")
+	runTestGit(t, upstream, "update-ref", "-d", "refs/heads/main")
+
+	if _, err := existing.Sync(t.Context(), "existing"); !errors.Is(err, ErrRepositoryFetch) {
+		t.Fatalf("existing checkout accepted tag in place of deleted branch: %v", err)
+	}
+	if got := gitRevParse(t, existingPath, "HEAD"); got != before.NewCommit {
+		t.Fatalf("fetch changed checkout from %s to %s", before.NewCommit, got)
+	}
+
+	freshPath := filepath.Join(root, "fresh")
+	fresh := NewGitHubSyncManagerWithCatalog(catalog, zap.NewNop(), freshPath, origin, "main")
+	if _, err := fresh.Sync(t.Context(), "fresh"); !errors.Is(err, ErrRepositoryFetch) {
+		t.Fatalf("fresh checkout accepted tag in place of deleted branch: %v", err)
+	}
+	if _, err := os.Lstat(freshPath); !os.IsNotExist(err) {
+		t.Fatalf("tag checkout was activated: %v", err)
+	}
+	if len(catalog.contents) != 1 || catalog.contents["ALPHA"] == "" {
+		t.Fatalf("deleted branch changed catalog: %v", catalog.contents)
+	}
+}
+
+func TestCheckoutOwnershipNormalizesOriginSuffix(t *testing.T) {
+	checkout := t.TempDir()
+	runTestGit(t, checkout, "init")
+	runTestGit(t, checkout, "remote", "add", "origin", "https://example.invalid/templates.git/")
+	manager := NewGitHubSyncManagerWithCatalog(newStatefulFixtureCatalog(), zap.NewNop(), checkout, "https://example.invalid/templates", "main")
+	if !manager.isOwnedCheckout(t.Context(), checkout) {
+		t.Fatal("equivalent origin ending in .git/ was rejected")
+	}
+	runTestGit(t, checkout, "remote", "set-url", "origin", "https://example.invalid/other.git/")
+	if manager.isOwnedCheckout(t.Context(), checkout) {
+		t.Fatal("different origin was accepted")
+	}
+}
+
+func TestCheckoutSwapRestoresBackupOnActivationFailure(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkoutPath := filepath.Join(root, "repo")
+	writeSyncFixture(t, checkoutPath, "existing.txt", []byte("old checkout"))
+	stagingParent, err := os.MkdirTemp(root, ".clone-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := filepath.Join(stagingParent, "missing")
+	backup := filepath.Join(stagingParent, "previous")
+	if err := swapStagedCheckout(root, checkoutPath, stage, backup); err == nil || !strings.Contains(err.Error(), "activate cloned checkout") {
+		t.Fatalf("expected activation to fail: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(checkoutPath, "existing.txt")); err != nil || string(data) != "old checkout" {
+		t.Fatalf("backup was not restored: %q, %v", data, err)
+	}
+	if _, err := os.Lstat(backup); !os.IsNotExist(err) {
+		t.Fatalf("restored checkout stayed in staging: %v", err)
+	}
+}

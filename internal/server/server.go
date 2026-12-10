@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -88,6 +89,15 @@ type Agent struct {
 	// Add other necessary fields like connection details
 }
 
+type agentConn struct {
+	stream   pb.HelloService_ConnectStreamServer
+	sendSlot chan struct{}
+}
+
+func newAgentConn(stream pb.HelloService_ConnectStreamServer) *agentConn {
+	return &agentConn{stream: stream, sendSlot: make(chan struct{}, 1)}
+}
+
 // Server implements the HelloService gRPC server
 type Server struct {
 	pb.UnimplementedHelloServiceServer
@@ -98,9 +108,9 @@ type Server struct {
 
 	// Track connected agents and their streams
 	agentsMutex        sync.RWMutex
-	agents             map[string]pb.HelloService_ConnectStreamServer // Store the gRPC stream
-	agentSendMu        map[string]*sync.Mutex                         // Per-agent stream send serialization
-	agentNotifyTimeout time.Duration                                  // Optional per-agent notification send deadline (default 10s)
+	agents             map[string]*agentConn
+	grpcDrainTimeout   time.Duration
+	agentNotifyTimeout time.Duration // Optional per-agent notification send deadline (default 10s)
 
 	// Track command status
 	commandsMutex sync.RWMutex
@@ -182,8 +192,7 @@ func NewServer(cfg *config.ServerConfig, logger *zap.Logger) (*Server, error) {
 		logger:          logger,
 		config:          cfg,
 		logFile:         logFile,
-		agents:          make(map[string]pb.HelloService_ConnectStreamServer),
-		agentSendMu:     make(map[string]*sync.Mutex),
+		agents:          make(map[string]*agentConn),
 		commands:        make(map[string]*CommandStatus),
 		responseStore:   responseStore,
 		valkeyClient:    valkeyClient,
@@ -315,33 +324,7 @@ func (s *Server) ConnectStream(stream pb.HelloService_ConnectStreamServer) error
 		return fmt.Errorf("agent token authentication failed: %w", err)
 	}
 
-	// Register the agent
-	s.agentsMutex.Lock()
-	s.agents[agentID] = stream
-	if s.agentSendMu == nil {
-		s.agentSendMu = make(map[string]*sync.Mutex)
-	}
-	// Fresh mutex per stream instance so a detached stalled send on an old
-	// stream cannot block sends on a reconnected stream for the same agentID.
-	s.agentSendMu[agentID] = &sync.Mutex{}
-	s.agentsMutex.Unlock()
-	s.syncConnectedAgentsToValKey()
-
-	// Cleanup when the function exits - only remove if THIS stream is still registered
-	defer func() {
-		s.agentsMutex.Lock()
-		if s.agents[agentID] == stream {
-			delete(s.agents, agentID)
-			delete(s.agentSendMu, agentID)
-			s.logger.Info("Agent disconnected from stream", zap.String("agent_id", agentID))
-		} else {
-			s.logger.Info("Agent stream replaced by newer connection, skipping cleanup",
-				zap.String("agent_id", agentID))
-		}
-		s.agentsMutex.Unlock()
-		s.syncConnectedAgentsToValKey()
-	}()
-
+	conn := newAgentConn(stream)
 	// Send welcome message - trigger initial status update/scan.
 	// If a token was issued, include it so the agent can persist it.
 	welcomeMsg := &pb.ServerMessage{
@@ -355,11 +338,31 @@ func (s *Server) ConnectStream(stream pb.HelloService_ConnectStreamServer) error
 		AuthToken: issuedToken, // Non-empty only when a new token was generated.
 	}
 
-	if err := s.sendOnStream(agentID, stream, welcomeMsg); err != nil {
+	if err := s.sendOnStream(stream.Context(), conn, welcomeMsg); err != nil {
 		s.logger.Error("Failed to send initial status command", zap.String("agent_id", agentID), zap.Error(err))
 		return fmt.Errorf("failed to send initial status command: %w", err)
 	}
 	s.logger.Info("Sent initial status command to agent", zap.String("agent_id", agentID))
+
+	// Register the agent
+	s.agentsMutex.Lock()
+	s.agents[agentID] = conn
+	s.agentsMutex.Unlock()
+	s.syncConnectedAgentsToValKey()
+
+	// Cleanup when the function exits - only remove if THIS stream is still registered
+	defer func() {
+		s.agentsMutex.Lock()
+		if s.agents[agentID] == conn {
+			delete(s.agents, agentID)
+			s.logger.Info("Agent disconnected from stream", zap.String("agent_id", agentID))
+		} else {
+			s.logger.Info("Agent stream replaced by newer connection, skipping cleanup",
+				zap.String("agent_id", agentID))
+		}
+		s.agentsMutex.Unlock()
+		s.syncConnectedAgentsToValKey()
+	}()
 
 	// Process incoming messages
 	for {
@@ -377,10 +380,10 @@ func (s *Server) ConnectStream(stream pb.HelloService_ConnectStreamServer) error
 			s.handleHeartbeat(agentID, msg.GetHeartbeat())
 
 		case pb.MessageType_RESULT:
-			s.handleCommandResult(agentID, msg.GetResult())
+			s.handleCommandResult(agentID, msg.GetResult(), conn)
 
 		case pb.MessageType_TEMPLATE_SYNC_REQUEST:
-			s.handleTemplateSyncRequest(agentID, msg.GetSyncRequest(), stream)
+			s.handleTemplateSyncRequest(agentID, msg.GetSyncRequest(), conn)
 
 		default:
 			s.logger.Warn("Received unknown message type",
@@ -408,7 +411,7 @@ func (s *Server) handleHeartbeat(agentID string, heartbeat *pb.HeartbeatMessage)
 }
 
 // handleCommandResult processes command result messages from agents
-func (s *Server) handleCommandResult(agentID string, result *pb.CommandResult) {
+func (s *Server) handleCommandResult(agentID string, result *pb.CommandResult, conn *agentConn) {
 	if result == nil {
 		s.logger.Warn("Received empty command result", zap.String("agent_id", agentID))
 		return
@@ -431,7 +434,7 @@ func (s *Server) handleCommandResult(agentID string, result *pb.CommandResult) {
 				zap.Int32("exit_code", result.ExitCode))
 			// Optionally process/log the result.Output here if needed
 			// Don't store in ResponseStore as there's no queue command ID
-			s.sendCommandAcknowledgment(agentID, result)
+			s.sendCommandAcknowledgment(agentID, result, conn)
 			return // Handled, exit function
 		}
 
@@ -442,7 +445,7 @@ func (s *Server) handleCommandResult(agentID string, result *pb.CommandResult) {
 			zap.String("command", result.Command))
 		// Optionally, could attempt the old s.commands lookup here as a fallback if needed
 		// Send acknowledgment even if not found, agent did its job
-		s.sendCommandAcknowledgment(agentID, result)
+		s.sendCommandAcknowledgment(agentID, result, conn)
 		return // Cannot proceed with storage
 	}
 
@@ -533,21 +536,11 @@ func (s *Server) handleCommandResult(agentID string, result *pb.CommandResult) {
 	}
 
 	// Send acknowledgment back to the agent
-	s.sendCommandAcknowledgment(agentID, result)
+	s.sendCommandAcknowledgment(agentID, result, conn)
 }
 
 // sendCommandAcknowledgment sends an acknowledgment message back to the agent
-func (s *Server) sendCommandAcknowledgment(agentID string, result *pb.CommandResult) {
-	s.agentsMutex.RLock()
-	stream, ok := s.agents[agentID]
-	s.agentsMutex.RUnlock()
-
-	if !ok {
-		s.logger.Error("Cannot send acknowledgment - agent not connected",
-			zap.String("agent_id", agentID))
-		return
-	}
-
+func (s *Server) sendCommandAcknowledgment(agentID string, result *pb.CommandResult, conn *agentConn) {
 	ackMsg := &pb.ServerMessage{
 		Id:   fmt.Sprintf("ack-%d", time.Now().Unix()),
 		Type: pb.MessageType_ACKNOWLEDGMENT,
@@ -559,7 +552,7 @@ func (s *Server) sendCommandAcknowledgment(agentID string, result *pb.CommandRes
 		},
 	}
 
-	if err := s.sendOnStream(agentID, stream, ackMsg); err != nil {
+	if err := s.sendOnStream(conn.stream.Context(), conn, ackMsg); err != nil {
 		s.logger.Error("Failed to send command acknowledgment",
 			zap.String("agent_id", agentID),
 			zap.Error(err))
@@ -567,7 +560,7 @@ func (s *Server) sendCommandAcknowledgment(agentID string, result *pb.CommandRes
 }
 
 // handleTemplateSyncRequest processes template sync requests from agents
-func (s *Server) handleTemplateSyncRequest(agentID string, syncReq *pb.TemplateSyncRequest, stream pb.HelloService_ConnectStreamServer) {
+func (s *Server) handleTemplateSyncRequest(agentID string, syncReq *pb.TemplateSyncRequest, conn *agentConn) {
 	if syncReq == nil {
 		s.logger.Warn("Received nil template sync request", zap.String("agent_id", agentID))
 		return
@@ -577,7 +570,7 @@ func (s *Server) handleTemplateSyncRequest(agentID string, syncReq *pb.TemplateS
 		zap.String("agent_id", agentID),
 		zap.Int64("last_sync", syncReq.LastSync))
 
-	ctx := context.Background()
+	ctx := conn.stream.Context()
 
 	// Get templates for sync from template manager
 	manifest, templates, err := s.templateManager.GetTemplatesForSync(ctx, syncReq.LastSync)
@@ -605,7 +598,7 @@ func (s *Server) handleTemplateSyncRequest(agentID string, syncReq *pb.TemplateS
 				},
 			},
 		}
-		if sendErr := s.sendOnStream(agentID, stream, errorManifest); sendErr != nil {
+		if sendErr := s.sendOnStream(ctx, conn, errorManifest); sendErr != nil {
 			s.logger.Error("Failed to send error manifest to agent",
 				zap.String("agent_id", agentID),
 				zap.Error(sendErr))
@@ -628,7 +621,7 @@ func (s *Server) handleTemplateSyncRequest(agentID string, syncReq *pb.TemplateS
 		},
 	}
 
-	if err := s.sendOnStream(agentID, stream, manifestMsg); err != nil {
+	if err := s.sendOnStream(ctx, conn, manifestMsg); err != nil {
 		s.logger.Error("Failed to send template manifest",
 			zap.String("agent_id", agentID),
 			zap.Error(err))
@@ -651,7 +644,7 @@ func (s *Server) handleTemplateSyncRequest(agentID string, syncReq *pb.TemplateS
 			},
 		}
 
-		if err := s.sendOnStream(agentID, stream, templateMsg); err != nil {
+		if err := s.sendOnStream(ctx, conn, templateMsg); err != nil {
 			s.logger.Error("Failed to send template",
 				zap.String("agent_id", agentID),
 				zap.String("template_id", template.TemplateId),
@@ -740,7 +733,7 @@ func (s *Server) handleExecuteCommand(cmd CommandMessage) {
 	targetAgentID := cmd.Target.ID
 
 	s.agentsMutex.RLock()
-	stream, exists := s.agents[targetAgentID]
+	conn, exists := s.agents[targetAgentID]
 	s.agentsMutex.RUnlock()
 
 	if !exists {
@@ -770,15 +763,23 @@ func (s *Server) handleExecuteCommand(cmd CommandMessage) {
 	}
 
 	s.logger.Info("Forwarding command to agent stream", zap.String("agentId", targetAgentID), zap.String("commandId", commandID), zap.String("command", cmd.Command))
-	if err := s.sendOnStream(targetAgentID, stream, commandToSend); err != nil {
+	sendCtx, cancel := context.WithTimeout(context.Background(), s.effectiveNotifyTimeout())
+	defer cancel()
+	if err := s.sendOnStream(sendCtx, conn, commandToSend); err != nil {
 		s.logger.Error("Failed to send command to agent stream", zap.String("agentId", targetAgentID), zap.Error(err))
 		// Remove from pending map if send fails
 		s.pendingCommandsMutex.Lock()
-		delete(s.pendingCommands, pendingKey)
+		if s.pendingCommands[pendingKey] == commandID {
+			delete(s.pendingCommands, pendingKey)
+		}
 		s.pendingCommandsMutex.Unlock()
-		s.agentsMutex.Lock()
-		delete(s.agents, targetAgentID)
-		s.agentsMutex.Unlock()
+		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			s.agentsMutex.Lock()
+			if s.agents[targetAgentID] == conn {
+				delete(s.agents, targetAgentID)
+			}
+			s.agentsMutex.Unlock()
+		}
 		s.replyToCommand(cmd, CommandResponse{Success: false, Error: "Failed to forward command to agent"})
 		return
 	}
@@ -1022,7 +1023,22 @@ func (s *Server) Stop() {
 
 	// Stop the gRPC server
 	if s.server != nil {
-		s.server.GracefulStop()
+		timeout := s.grpcDrainTimeout
+		if timeout <= 0 {
+			timeout = 5 * time.Second
+		}
+		drained := make(chan struct{})
+		go func() {
+			s.server.GracefulStop()
+			close(drained)
+		}()
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-drained:
+		case <-timer.C:
+			s.server.Stop()
+		}
 	}
 
 	// Close the log file
@@ -1072,27 +1088,51 @@ func (s *Server) effectiveNotifyTimeout() time.Duration {
 	return defaultAgentNotifyTimeout
 }
 
-func (s *Server) agentSendMutex(agentID string) *sync.Mutex {
-	s.agentsMutex.Lock()
-	defer s.agentsMutex.Unlock()
-	if s.agentSendMu == nil {
-		s.agentSendMu = make(map[string]*sync.Mutex)
+// sendOnStream acquires the stream's send slot before starting a send. A
+// cancelled caller leaves an in-flight Send holding the slot until it returns.
+func (s *Server) sendOnStream(ctx context.Context, conn *agentConn, msg *pb.ServerMessage) error {
+	streamCtx := conn.stream.Context()
+	var serverDone <-chan struct{}
+	if s.syncCtx != nil {
+		serverDone = s.syncCtx.Done()
 	}
-	mu, ok := s.agentSendMu[agentID]
-	if !ok {
-		mu = &sync.Mutex{}
-		s.agentSendMu[agentID] = mu
-	}
-	return mu
-}
 
-// sendOnStream serializes all ServerStream.Send calls on a single agent stream,
-// because grpc.ServerStream.Send is not safe for concurrent callers.
-func (s *Server) sendOnStream(agentID string, stream pb.HelloService_ConnectStreamServer, msg *pb.ServerMessage) error {
-	mu := s.agentSendMutex(agentID)
-	mu.Lock()
-	defer mu.Unlock()
-	return stream.Send(msg)
+	select {
+	case conn.sendSlot <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-streamCtx.Done():
+		return streamCtx.Err()
+	case <-serverDone:
+		return s.syncCtx.Err()
+	}
+
+	sendResult := make(chan error, 1)
+	go func() {
+		defer func() { <-conn.sendSlot }()
+		// Cancellation may race with slot acquisition or goroutine startup.
+		select {
+		case <-ctx.Done():
+			sendResult <- ctx.Err()
+		case <-streamCtx.Done():
+			sendResult <- streamCtx.Err()
+		case <-serverDone:
+			sendResult <- s.syncCtx.Err()
+		default:
+			sendResult <- conn.stream.Send(msg)
+		}
+	}()
+
+	select {
+	case err := <-sendResult:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-streamCtx.Done():
+		return streamCtx.Err()
+	case <-serverDone:
+		return s.syncCtx.Err()
+	}
 }
 
 // SendCommandToAgent sends a command to a specific agent
@@ -1117,7 +1157,7 @@ func (s *Server) SendCommandToAgentContext(ctx context.Context, agentID, command
 	}
 
 	s.agentsMutex.RLock()
-	stream, ok := s.agents[agentID]
+	conn, ok := s.agents[agentID]
 	s.agentsMutex.RUnlock()
 
 	if !ok {
@@ -1165,26 +1205,7 @@ func (s *Server) SendCommandToAgentContext(ctx context.Context, agentID, command
 	sendCtx, cancel := context.WithTimeout(ctx, s.effectiveNotifyTimeout())
 	defer cancel()
 
-	var serverDone <-chan struct{}
-	if s.syncCtx != nil {
-		serverDone = s.syncCtx.Done()
-	}
-
-	sendErrCh := make(chan error, 1)
-	go func() {
-		sendErrCh <- s.sendOnStream(agentID, stream, cmdMsg)
-	}()
-
-	var sendErr error
-	select {
-	case sendErr = <-sendErrCh:
-	case <-sendCtx.Done():
-		sendErr = fmt.Errorf("timed out or cancelled sending command to agent %s: %w", agentID, sendCtx.Err())
-	case <-serverDone:
-		sendErr = fmt.Errorf("server shutting down while sending command to agent %s: %w", agentID, s.syncCtx.Err())
-	}
-
-	if sendErr != nil {
+	if sendErr := s.sendOnStream(sendCtx, conn, cmdMsg); sendErr != nil {
 		s.logger.Warn("Failed to send command to agent",
 			zap.String("command_id", cmdID),
 			zap.String("agent_id", agentID),

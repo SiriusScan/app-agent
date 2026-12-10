@@ -120,6 +120,13 @@ type cachedSyncer struct {
 type syncRunOutcome struct {
 	Skipped bool
 	Summary *templatevalkey.SyncSummary
+	notify  bool
+}
+
+type repoLock struct {
+	done            chan struct{}
+	syncing         bool
+	resyncRequested bool
 }
 
 // RepositoryManager manages multiple template repositories
@@ -129,7 +136,7 @@ type RepositoryManager struct {
 	logger        *zap.Logger
 	basePath      string
 	syncManagers  map[string]cachedSyncer
-	repoLocks     map[string]chan struct{}
+	repoLocks     map[string]*repoLock
 	notifyPending map[string]bool
 	notifyGen     map[string]uint64
 	syncMutex     sync.Mutex
@@ -151,7 +158,7 @@ func NewRepositoryManager(valkeyClient valkey.Client, logger *zap.Logger, basePa
 		logger:        logger,
 		basePath:      basePath,
 		syncManagers:  make(map[string]cachedSyncer),
-		repoLocks:     make(map[string]chan struct{}),
+		repoLocks:     make(map[string]*repoLock),
 		notifyPending: make(map[string]bool),
 		notifyGen:     make(map[string]uint64),
 		storage:       storage,
@@ -180,7 +187,7 @@ func newRepositoryManagerWithStore(
 		logger:        logger,
 		basePath:      basePath,
 		syncManagers:  make(map[string]cachedSyncer),
-		repoLocks:     make(map[string]chan struct{}),
+		repoLocks:     make(map[string]*repoLock),
 		notifyPending: make(map[string]bool),
 		notifyGen:     make(map[string]uint64),
 		syncFactory:   syncFactory,
@@ -248,50 +255,89 @@ func (rm *RepositoryManager) InitializeDefaultRepository(ctx context.Context) er
 
 // LoadRepositories reads repository list from Valkey
 func (rm *RepositoryManager) LoadRepositories(ctx context.Context) ([]Repository, error) {
-	manifestData, exists, err := rm.manifestStore.GetManifest(ctx)
+	manifest, _, err := rm.loadRepositoryManifest(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get repository manifest: %w", err)
+		return nil, err
 	}
-	if !exists {
+	if manifest == nil {
 		return nil, fmt.Errorf("repository manifest not found")
 	}
-
-	var manifest RepositoryManifest
-	if err := json.Unmarshal([]byte(manifestData), &manifest); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal manifest: %w", err)
-	}
-
 	return manifest.Repositories, nil
 }
 
-// SyncRepository syncs a specific repository. Overlapping triggers for the same
-// repository ID are skipped so two syncs never operate on the same checkout in
-// parallel.
+func (rm *RepositoryManager) loadRepositoryManifest(ctx context.Context) (*RepositoryManifest, string, error) {
+	data, exists, err := rm.manifestStore.GetManifest(ctx)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to get repository manifest: %w", err)
+	}
+	if !exists {
+		return nil, "", nil
+	}
+	var manifest RepositoryManifest
+	if err := json.Unmarshal([]byte(data), &manifest); err != nil {
+		return nil, "", fmt.Errorf("failed to unmarshal manifest: %w", err)
+	}
+	return &manifest, data, nil
+}
+
+// SyncRepository syncs a specific repository. Explicit requests that overlap
+// an active sync coalesce into a follow-up pass with fresh repository config.
 func (rm *RepositoryManager) SyncRepository(ctx context.Context, repoID string) error {
-	_, err := rm.syncRepository(ctx, repoID)
+	_, err := rm.syncRepository(ctx, repoID, true)
 	return err
 }
 
-func (rm *RepositoryManager) syncRepository(ctx context.Context, repoID string) (syncRunOutcome, error) {
+func (rm *RepositoryManager) syncRepository(ctx context.Context, repoID string, explicit bool) (syncRunOutcome, error) {
 	if err := templatevalkey.ValidateRepositoryID(repoID); err != nil {
 		return syncRunOutcome{}, err
 	}
 
-	release, acquired := rm.tryAcquireRepoLock(repoID)
-	if !acquired {
-		rm.logger.Info("Repository sync already in progress, skipping overlapping trigger",
-			zap.String("repository", repoID))
-		return syncRunOutcome{Skipped: true}, nil
-	}
-	released := false
-	releaseOnce := func() {
-		if !released {
-			released = true
-			release()
+	var lock *repoLock
+	for {
+		if err := ctx.Err(); err != nil {
+			return syncRunOutcome{}, err
+		}
+		var acquired bool
+		lock, acquired = rm.tryLockRepo(repoID, true, explicit)
+		if acquired {
+			break
+		}
+		if !explicit || lock.syncing {
+			return syncRunOutcome{Skipped: true}, nil
+		}
+		// If deletion owns the lock, wait for it to finish before loading config.
+		select {
+		case <-lock.done:
+		case <-ctx.Done():
+			return syncRunOutcome{}, ctx.Err()
 		}
 	}
-	defer releaseOnce()
 
+	var outcome syncRunOutcome
+	var err error
+	notify := false
+	for {
+		outcome, err = rm.syncRepositoryInternal(ctx, repoID)
+		if errors.Is(err, templatevalkey.ErrSyncAborted) {
+			rm.clearNotifyPending(repoID)
+			rm.logger.Info("Repository configuration changed during sync, discarding result",
+				zap.String("repository", repoID), zap.Error(err))
+			outcome.Skipped = true
+			err = nil
+		}
+		notify = notify || outcome.notify
+		notifyGen, pending := rm.pendingNotifyState(repoID)
+		if rm.finishRepoSync(ctx, repoID, lock) {
+			// The repository lock has been released so a slow agent cannot block syncs.
+			if notify && pending && rm.server != nil && rm.notifyAgents(ctx) {
+				rm.clearNotifyPendingIfUnchanged(repoID, notifyGen)
+			}
+			return outcome, err
+		}
+	}
+}
+
+func (rm *RepositoryManager) syncRepositoryInternal(ctx context.Context, repoID string) (syncRunOutcome, error) {
 	start := time.Now()
 
 	// Load repositories
@@ -324,30 +370,23 @@ func (rm *RepositoryManager) syncRepository(ctx context.Context, repoID string) 
 	_, repoPath, err := templatevalkey.ResolveSafeCheckoutPath(rm.basePath, repoID)
 	if err != nil {
 		errorMsg := err.Error()
-		if _, updateErr := rm.updateRepositoryStatus(ctx, repoID, "error", &errorMsg, 0, false); updateErr != nil {
-			rm.logger.Warn("Failed to update error status", zap.Error(updateErr))
+		if err := rm.finalizeRepositoryStatus(ctx, *targetRepo, "error", &errorMsg, 0, false); err != nil {
+			return syncRunOutcome{}, err
 		}
 		return syncRunOutcome{}, fmt.Errorf("unsafe checkout path for repository %q: %w", repoID, err)
 	}
 
-	// Update status to syncing via CAS (preserving LastSync and TemplateCount;
-	// skips if the repository was deleted or disabled concurrently via the API).
-	applied, err := rm.updateRepositoryStatus(ctx, repoID, "syncing", nil, 0, false)
-	if err != nil {
+	// Fence the sync against edits to the source captured in targetRepo.
+	if err := rm.updateRepositoryStatus(ctx, *targetRepo, "syncing", nil, 0, false); err != nil {
+		if errors.Is(err, templatevalkey.ErrSyncAborted) {
+			return syncRunOutcome{}, err
+		}
 		rm.logger.Warn("Failed to update repository status", zap.Error(err))
-	} else if !applied {
-		rm.logger.Info("Repository removed or disabled before sync started, skipping",
-			zap.String("repository", repoID))
-		return syncRunOutcome{Skipped: true}, nil
 	}
 
-	// Get or create sync manager for this repository
 	syncManager := rm.getOrCreateSyncManager(repoID, repoPath, targetRepo.URL, targetRepo.Branch)
-
-	// Perform sync, re-checking manifest membership/enabled state immediately
-	// before publishing templates to Valkey.
 	summary, err := syncManager.SyncWithPrePublishCheck(ctx, repoID, func(checkCtx context.Context) error {
-		return rm.ensureRepositoryStillActive(checkCtx, repoID)
+		return rm.ensureRepositoryStillActive(checkCtx, *targetRepo)
 	})
 	duration := time.Since(start)
 	var oldCommit, newCommit string
@@ -361,11 +400,7 @@ func (rm *RepositoryManager) syncRepository(ctx context.Context, repoID string) 
 
 	if err != nil {
 		if errors.Is(err, templatevalkey.ErrSyncAborted) {
-			rm.clearNotifyPending(repoID)
-			rm.logger.Info("Repository removed or disabled during sync, discarding result",
-				zap.String("repository", repoID),
-				zap.Duration("duration", duration))
-			return syncRunOutcome{Skipped: true}, nil
+			return syncRunOutcome{}, err
 		}
 
 		if errors.Is(err, templatevalkey.ErrRepositoryFetch) && hadPreviousSync {
@@ -374,8 +409,8 @@ func (rm *RepositoryManager) syncRepository(ctx context.Context, repoID string) 
 			// existing status model (status stays "synced" without advancing
 			// LastSync, while ErrorMessage explains why it is stale).
 			staleMsg := fmt.Sprintf("stale: fetch failed (keeping previously synced templates): %v", err)
-			if _, updateErr := rm.updateRepositoryStatus(ctx, repoID, "synced", &staleMsg, 0, false); updateErr != nil {
-				rm.logger.Warn("Failed to update stale repository status", zap.Error(updateErr))
+			if statusErr := rm.finalizeRepositoryStatus(ctx, *targetRepo, "synced", &staleMsg, 0, false); statusErr != nil {
+				return syncRunOutcome{}, statusErr
 			}
 
 			rm.logger.Warn("Repository sync completed (stale)",
@@ -386,18 +421,18 @@ func (rm *RepositoryManager) syncRepository(ctx context.Context, repoID string) 
 				zap.Duration("duration", duration),
 				zap.Error(err))
 
-			return syncRunOutcome{Summary: summary}, fmt.Errorf("sync failed (stale): %w", err)
+			return syncRunOutcome{Summary: summary, notify: true}, fmt.Errorf("sync failed (stale): %w", err)
+		}
+
+		errorMsg := err.Error()
+		if statusErr := rm.finalizeRepositoryStatus(ctx, *targetRepo, "error", &errorMsg, 0, false); statusErr != nil {
+			return syncRunOutcome{}, statusErr
 		}
 
 		// If a catalog write failed midway after validation, remember to notify
 		// agents once a subsequent sync succeeds so partial writes are never silent.
 		if !errors.Is(err, templatevalkey.ErrRepositoryFetch) {
 			rm.markNotifyPending(repoID)
-		}
-
-		errorMsg := err.Error()
-		if _, updateErr := rm.updateRepositoryStatus(ctx, repoID, "error", &errorMsg, 0, false); updateErr != nil {
-			rm.logger.Warn("Failed to update error status", zap.Error(updateErr))
 		}
 
 		rm.logger.Error("Repository sync failed",
@@ -418,17 +453,8 @@ func (rm *RepositoryManager) syncRepository(ctx context.Context, repoID string) 
 		templateCount = summary.TemplatesImported
 	}
 
-	// Update status to synced via CAS, advancing LastSync and clearing any stale/error message.
-	// If the repository was deleted or disabled concurrently via the API, skip status write & notify.
-	applied, err = rm.updateRepositoryStatus(ctx, repoID, "synced", nil, templateCount, true)
-	if err != nil {
-		rm.logger.Warn("Failed to update synced status", zap.Error(err))
-	} else if !applied {
-		rm.clearNotifyPending(repoID)
-		rm.logger.Info("Repository removed or disabled before status commit, skipping notification",
-			zap.String("repository", repoID),
-			zap.Duration("duration", duration))
-		return syncRunOutcome{Skipped: true, Summary: summary}, nil
+	if err := rm.finalizeRepositoryStatus(ctx, *targetRepo, "synced", nil, templateCount, true); err != nil {
+		return syncRunOutcome{Summary: summary}, err
 	}
 
 	rm.logger.Info("Repository sync summary",
@@ -443,19 +469,7 @@ func (rm *RepositoryManager) syncRepository(ctx context.Context, repoID string) 
 	if summary.Changed {
 		rm.markNotifyPending(repoID)
 	}
-	notifyGen, shouldNotify := rm.pendingNotifyState(repoID)
-
-	// Release the per-repository lock BEFORE notifying connected agents so a
-	// slow or stalled agent stream can never hold the repository lock.
-	releaseOnce()
-
-	if shouldNotify && rm.server != nil {
-		if rm.notifyAgents(ctx) {
-			rm.clearNotifyPendingIfUnchanged(repoID, notifyGen)
-		}
-	}
-
-	return syncRunOutcome{Summary: summary}, nil
+	return syncRunOutcome{Summary: summary, notify: true}, nil
 }
 
 // SyncAllRepositories syncs all enabled repositories
@@ -483,7 +497,7 @@ func (rm *RepositoryManager) SyncAllRepositories(ctx context.Context) error {
 			continue
 		}
 
-		outcome, err := rm.syncRepository(ctx, repo.ID)
+		outcome, err := rm.syncRepository(ctx, repo.ID, false)
 		if err != nil {
 			syncErrors = append(syncErrors, err)
 		} else if outcome.Skipped {
@@ -585,20 +599,32 @@ func (rm *RepositoryManager) DeleteRepository(ctx context.Context, repoID string
 
 // Helper methods
 
-func (rm *RepositoryManager) ensureRepositoryStillActive(ctx context.Context, repoID string) error {
-	repos, err := rm.LoadRepositories(ctx)
+func (rm *RepositoryManager) ensureRepositoryStillActive(ctx context.Context, expected Repository) error {
+	manifest, _, err := rm.loadRepositoryManifest(ctx)
 	if err != nil {
 		return err
 	}
-	for i := range repos {
-		if repos[i].ID == repoID {
-			if !repos[i].Enabled {
-				return fmt.Errorf("repository %q is disabled", repoID)
+	_, err = activeRepository(manifest, expected)
+	return err
+}
+
+func activeRepository(manifest *RepositoryManifest, expected Repository) (*Repository, error) {
+	if manifest != nil {
+		for i := range manifest.Repositories {
+			repo := &manifest.Repositories[i]
+			if repo.ID != expected.ID {
+				continue
 			}
-			return nil
+			if !repo.Enabled {
+				return nil, fmt.Errorf("%w: repository %q is disabled", templatevalkey.ErrSyncAborted, expected.ID)
+			}
+			if repo.URL != expected.URL || repo.Branch != expected.Branch {
+				return nil, fmt.Errorf("%w: repository %q source changed", templatevalkey.ErrSyncAborted, expected.ID)
+			}
+			return repo, nil
 		}
 	}
-	return fmt.Errorf("repository %q was deleted", repoID)
+	return nil, fmt.Errorf("%w: repository %q was deleted", templatevalkey.ErrSyncAborted, expected.ID)
 }
 
 func (rm *RepositoryManager) markNotifyPending(repoID string) uint64 {
@@ -635,39 +661,52 @@ func (rm *RepositoryManager) clearNotifyPendingIfUnchanged(repoID string, gen ui
 	}
 }
 
-func (rm *RepositoryManager) repoLock(repoID string) chan struct{} {
+func (rm *RepositoryManager) tryLockRepo(repoID string, syncing, explicit bool) (*repoLock, bool) {
 	rm.syncMutex.Lock()
 	defer rm.syncMutex.Unlock()
 
-	if rm.repoLocks == nil {
-		rm.repoLocks = make(map[string]chan struct{})
+	if lock := rm.repoLocks[repoID]; lock != nil {
+		if lock.syncing && explicit {
+			lock.resyncRequested = true
+		}
+		return lock, false
 	}
-	ch, exists := rm.repoLocks[repoID]
-	if !exists {
-		ch = make(chan struct{}, 1)
-		rm.repoLocks[repoID] = ch
-	}
-	return ch
+	lock := &repoLock{done: make(chan struct{}), syncing: syncing}
+	rm.repoLocks[repoID] = lock
+	return lock, true
 }
 
-func (rm *RepositoryManager) tryAcquireRepoLock(repoID string) (func(), bool) {
-	ch := rm.repoLock(repoID)
-	select {
-	case ch <- struct{}{}:
-		return func() { <-ch }, true
-	default:
-		return nil, false
+// Consume a pending request or release the lock atomically with respect to new requests.
+func (rm *RepositoryManager) finishRepoSync(ctx context.Context, repoID string, lock *repoLock) bool {
+	rm.syncMutex.Lock()
+	defer rm.syncMutex.Unlock()
+	if lock.resyncRequested && ctx.Err() == nil {
+		lock.resyncRequested = false
+		return false
 	}
+	delete(rm.repoLocks, repoID)
+	close(lock.done)
+	return true
 }
 
 func (rm *RepositoryManager) acquireRepoLock(ctx context.Context, repoID string) (func(), bool) {
-	ch := rm.repoLock(repoID)
-	select {
-	case ch <- struct{}{}:
-		return func() { <-ch }, true
-	case <-ctx.Done():
-		return nil, false
+	for ctx.Err() == nil {
+		lock, acquired := rm.tryLockRepo(repoID, false, false)
+		if acquired {
+			return func() {
+				rm.syncMutex.Lock()
+				defer rm.syncMutex.Unlock()
+				delete(rm.repoLocks, repoID)
+				close(lock.done)
+			}, true
+		}
+		select {
+		case <-lock.done:
+		case <-ctx.Done():
+			return nil, false
+		}
 	}
+	return nil, false
 }
 
 func (rm *RepositoryManager) getOrCreateSyncManager(repoID, repoPath, repoURL, branch string) repoSyncer {
@@ -687,80 +726,68 @@ func (rm *RepositoryManager) getOrCreateSyncManager(repoID, repoPath, repoURL, b
 	return manager
 }
 
-// updateRepositoryStatus updates only the status fields of repoID using
-// compare-and-set retries so concurrent API edits (disables, deletes, URL
-// edits, or other repository updates) are never silently overwritten.
-// Returns applied=false when the repository was deleted or disabled concurrently.
+// Final status writes get a short independent deadline so a timed-out sync
+// can still move the repository out of "syncing".
+func (rm *RepositoryManager) finalizeRepositoryStatus(ctx context.Context, expected Repository, status string, errorMsg *string, templateCount int, recordSyncSuccess bool) error {
+	statusCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	err := rm.updateRepositoryStatus(statusCtx, expected, status, errorMsg, templateCount, recordSyncSuccess)
+	if errors.Is(err, templatevalkey.ErrSyncAborted) {
+		return err
+	}
+	if err != nil {
+		rm.logger.Warn("Failed to update final repository status", zap.String("status", status), zap.Error(err))
+	}
+	return nil
+}
+
+// updateRepositoryStatus uses compare-and-set retries to preserve concurrent
+// API edits, and only writes status for the source captured at sync start.
 func (rm *RepositoryManager) updateRepositoryStatus(
 	ctx context.Context,
-	repoID, status string,
+	expected Repository,
+	status string,
 	errorMsg *string,
 	templateCount int,
 	recordSyncSuccess bool,
-) (bool, error) {
+) error {
 	for attempt := 0; attempt < maxManifestCASAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return err
 		}
 
-		manifestData, exists, err := rm.manifestStore.GetManifest(ctx)
+		manifest, previous, err := rm.loadRepositoryManifest(ctx)
 		if err != nil {
-			return false, fmt.Errorf("failed to get manifest: %w", err)
+			return err
 		}
-		if !exists {
-			return false, nil
-		}
-
-		var manifest RepositoryManifest
-		if err := json.Unmarshal([]byte(manifestData), &manifest); err != nil {
-			return false, fmt.Errorf("failed to unmarshal manifest: %w", err)
+		repo, err := activeRepository(manifest, expected)
+		if err != nil {
+			return err
 		}
 
-		found := false
 		now := time.Now().Format(time.RFC3339)
-
-		for i := range manifest.Repositories {
-			if manifest.Repositories[i].ID == repoID {
-				// Never re-enable or overwrite status on a repository disabled via the API.
-				if !manifest.Repositories[i].Enabled {
-					return false, nil
-				}
-				manifest.Repositories[i].Status = status
-				manifest.Repositories[i].ErrorMessage = errorMsg
-				manifest.Repositories[i].UpdatedAt = now
-
-				if recordSyncSuccess {
-					manifest.Repositories[i].LastSync = &now
-					manifest.Repositories[i].TemplateCount = templateCount
-				}
-
-				found = true
-				break
-			}
+		repo.Status = status
+		repo.ErrorMessage = errorMsg
+		repo.UpdatedAt = now
+		if recordSyncSuccess {
+			repo.LastSync = &now
+			repo.TemplateCount = templateCount
 		}
-
-		// Never re-add a repository deleted via the API.
-		if !found {
-			return false, nil
-		}
-
 		manifest.UpdatedAt = now
 
 		data, err := json.Marshal(manifest)
 		if err != nil {
-			return false, fmt.Errorf("failed to marshal manifest: %w", err)
+			return fmt.Errorf("failed to marshal manifest: %w", err)
 		}
-
-		swapped, err := rm.manifestStore.CompareAndSetManifest(ctx, manifestData, string(data))
+		swapped, err := rm.manifestStore.CompareAndSetManifest(ctx, previous, string(data))
 		if err != nil {
-			return false, fmt.Errorf("failed to save manifest: %w", err)
+			return fmt.Errorf("failed to save manifest: %w", err)
 		}
 		if swapped {
-			return true, nil
+			return nil
 		}
 	}
-
-	return false, fmt.Errorf("repository manifest changed too often during status update for %s", repoID)
+	return fmt.Errorf("repository manifest changed too often during status update for %s", expected.ID)
 }
 
 func (rm *RepositoryManager) countRepositoryTemplates(ctx context.Context, repoID string) (int, error) {

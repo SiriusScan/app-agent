@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -482,7 +483,7 @@ func (g *GitHubSyncManager) syncCheckoutWithStats(
 	}
 	if prePublishCheck != nil {
 		if err := prePublishCheck(ctx); err != nil {
-			return 0, 0, false, fmt.Errorf("%w: %v", ErrSyncAborted, err)
+			return 0, 0, false, err
 		}
 	}
 
@@ -565,7 +566,7 @@ func repositoryStatistics(templates []stagedTemplate, customCount int) TemplateS
 }
 
 // ensureRepository validates URL/branch/checkout ownership and either clones a
-// fresh checkout or fetches origin <branch> and resets hard to FETCH_HEAD.
+// fresh checkout or fetches the exact branch ref and resets hard to FETCH_HEAD.
 func (g *GitHubSyncManager) ensureRepository(ctx context.Context) (string, string, error) {
 	if err := ValidateRepositoryURL(g.repoURL); err != nil {
 		return "", "", err
@@ -618,7 +619,7 @@ func (g *GitHubSyncManager) ensureRepository(ctx context.Context) (string, strin
 	g.logger.Debug("Fetching repository updates",
 		zap.String("path", checkoutPath),
 		zap.String("branch", branch))
-	if output, err := g.runGit(ctx, checkoutPath, checkoutPath, "fetch", "--no-tags", "--no-recurse-submodules", "--", "origin", branch); err != nil {
+	if output, err := g.runGit(ctx, checkoutPath, checkoutPath, "fetch", "--no-tags", "--no-recurse-submodules", "--", "origin", "refs/heads/"+branch); err != nil {
 		return oldCommit, oldCommit, fmt.Errorf("%w: fetch origin %s: %s: %w",
 			ErrRepositoryFetch, branch, strings.TrimSpace(string(output)), err)
 	}
@@ -660,15 +661,30 @@ func (g *GitHubSyncManager) isOwnedCheckout(ctx context.Context, checkoutPath st
 	if err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
 		return false
 	}
-	resolvedGitDir, err := filepath.EvalSymlinks(gitDir)
-	if err != nil || resolvedGitDir != gitDir {
+	bare, err := g.runGit(ctx, checkoutPath, checkoutPath, "rev-parse", "--is-bare-repository")
+	if err != nil || strings.TrimSpace(string(bare)) != "false" {
 		return false
+	}
+	for _, check := range []struct{ flag, path string }{
+		{"--show-toplevel", checkoutPath},
+		{"--absolute-git-dir", gitDir},
+	} {
+		out, err := g.runGit(ctx, checkoutPath, checkoutPath, "rev-parse", check.flag)
+		if err != nil {
+			return false
+		}
+		actual, actualErr := filepath.EvalSymlinks(strings.TrimSpace(string(out)))
+		expected, expectedErr := filepath.EvalSymlinks(check.path)
+		if actualErr != nil || expectedErr != nil || actual != expected {
+			return false
+		}
 	}
 	out, err := g.runGit(ctx, checkoutPath, checkoutPath, "config", "--get", "remote.origin.url")
-	if err != nil {
-		return false
-	}
-	return strings.TrimSpace(string(out)) == g.repoURL
+	return err == nil && normalizeOriginURL(string(out)) == normalizeOriginURL(g.repoURL)
+}
+
+func normalizeOriginURL(url string) string {
+	return strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(url), "/"), ".git")
 }
 
 // cloneFreshCheckout clones into a temporary staging directory directly under
@@ -678,8 +694,13 @@ func (g *GitHubSyncManager) cloneFreshCheckout(ctx context.Context, resolvedRoot
 	if err != nil {
 		return "", "", fmt.Errorf("create clone staging directory: %w", err)
 	}
+	backupPath := filepath.Join(stagingParent, "previous")
+	activated := false
 	defer func() {
-		_ = safeRemoveDirectChildDir(resolvedRoot, stagingParent)
+		// If restoration failed, retain the previous checkout for recovery.
+		if _, err := os.Lstat(backupPath); activated || os.IsNotExist(err) {
+			_ = safeRemoveDirectChildDir(resolvedRoot, stagingParent)
+		}
 	}()
 
 	stagingCheckout := filepath.Join(stagingParent, "checkout")
@@ -691,22 +712,47 @@ func (g *GitHubSyncManager) cloneFreshCheckout(ctx context.Context, resolvedRoot
 			ErrRepositoryFetch, g.repoURL, branch, strings.TrimSpace(string(output)), err)
 	}
 
-	// Re-verify target is not a symlink and remove any existing unowned/stale
-	// directory directly under resolvedRoot before moving the fresh clone in.
-	if _, err := os.Lstat(checkoutPath); err == nil {
-		if err := safeRemoveDirectChildDir(resolvedRoot, checkoutPath); err != nil {
-			return "", "", fmt.Errorf("replace existing directory %q: %w", checkoutPath, err)
-		}
+	head, err := g.runGit(ctx, stagingCheckout, stagingCheckout, "symbolic-ref", "--quiet", "HEAD")
+	if err != nil || strings.TrimSpace(string(head)) != "refs/heads/"+branch {
+		return "", "", fmt.Errorf("%w: clone %s did not check out branch refs/heads/%s", ErrRepositoryFetch, g.repoURL, branch)
+	}
+	newCommit, err := g.revParse(ctx, stagingCheckout, "HEAD")
+	if err != nil {
+		return "", "", fmt.Errorf("resolve cloned HEAD: %w", err)
+	}
+
+	if err := swapStagedCheckout(resolvedRoot, checkoutPath, stagingCheckout, backupPath); err != nil {
+		return "", "", err
+	}
+	activated = true
+	return "", newCommit, nil
+}
+
+func swapStagedCheckout(resolvedRoot, checkoutPath, stagingCheckout, backupPath string) error {
+	root, target, err := ResolveSafeCheckoutPath(resolvedRoot, filepath.Base(checkoutPath))
+	if err != nil {
+		return err
+	}
+	if root != resolvedRoot || target != checkoutPath {
+		return fmt.Errorf("refusing to replace checkout %q outside root %q", checkoutPath, resolvedRoot)
+	}
+	hasBackup := false
+	if err := os.Rename(checkoutPath, backupPath); err == nil {
+		hasBackup = true
 	} else if !os.IsNotExist(err) {
-		return "", "", fmt.Errorf("stat checkout path %q: %w", checkoutPath, err)
+		return fmt.Errorf("back up existing checkout %q: %w", checkoutPath, err)
 	}
 
 	if err := os.Rename(stagingCheckout, checkoutPath); err != nil {
-		return "", "", fmt.Errorf("activate cloned checkout %q: %w", checkoutPath, err)
+		activateErr := fmt.Errorf("activate cloned checkout %q: %w", checkoutPath, err)
+		if hasBackup {
+			if restoreErr := os.Rename(backupPath, checkoutPath); restoreErr != nil {
+				return errors.Join(activateErr, fmt.Errorf("restore checkout from %q: %w", backupPath, restoreErr))
+			}
+		}
+		return activateErr
 	}
-
-	newCommit := g.headCommit(ctx, checkoutPath)
-	return "", newCommit, nil
+	return nil
 }
 
 func (g *GitHubSyncManager) headCommit(ctx context.Context, checkoutPath string) string {
@@ -744,7 +790,16 @@ func (g *GitHubSyncManager) runGit(ctx context.Context, dir, safeDir string, arg
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	env := withEnv(os.Environ(), "GIT_TERMINAL_PROMPT", "0")
+	env := slices.DeleteFunc(os.Environ(), func(entry string) bool {
+		key, _, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(key) {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+			"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES":
+			return true
+		}
+		return false
+	})
+	env = withEnv(env, "GIT_TERMINAL_PROMPT", "0")
 	env = withEnv(env, "GIT_ALLOW_PROTOCOL", "https:ssh:file")
 	cmd.Env = env
 	configureGitCommand(cmd)
