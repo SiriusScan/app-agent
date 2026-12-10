@@ -290,7 +290,7 @@ func TestGitHubSyncManagerClonesAndPicksUpNewCommit(t *testing.T) {
 
 	storage := newStatefulFixtureCatalog()
 	checkoutDir := filepath.Join(t.TempDir(), "checkout")
-	manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), checkoutDir, upstream, "main")
+	manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), checkoutDir, "file://"+upstream, "main")
 
 	summary1, err := manager.Sync(context.Background(), "fixture")
 	if err != nil {
@@ -339,7 +339,7 @@ func TestGitHubSyncManagerRecoversFromNonFastForwardDetachedAndDirty(t *testing.
 		})
 		storage := newStatefulFixtureCatalog()
 		checkoutDir := filepath.Join(t.TempDir(), "checkout")
-		manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), checkoutDir, upstream, "main")
+		manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), checkoutDir, "file://"+upstream, "main")
 
 		if _, err := manager.Sync(context.Background(), "fixture"); err != nil {
 			t.Fatalf("initial sync failed: %v", err)
@@ -374,7 +374,7 @@ func TestGitHubSyncManagerRecoversFromNonFastForwardDetachedAndDirty(t *testing.
 		})
 		storage := newStatefulFixtureCatalog()
 		checkoutDir := filepath.Join(t.TempDir(), "checkout")
-		manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), checkoutDir, upstream, "main")
+		manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), checkoutDir, "file://"+upstream, "main")
 
 		if _, err := manager.Sync(context.Background(), "fixture"); err != nil {
 			t.Fatalf("initial sync failed: %v", err)
@@ -408,7 +408,7 @@ func TestGitHubSyncManagerRecoversFromNonFastForwardDetachedAndDirty(t *testing.
 		})
 		storage := newStatefulFixtureCatalog()
 		checkoutDir := filepath.Join(t.TempDir(), "checkout")
-		manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), checkoutDir, upstream, "main")
+		manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), checkoutDir, "file://"+upstream, "main")
 
 		if _, err := manager.Sync(context.Background(), "fixture"); err != nil {
 			t.Fatalf("initial sync failed: %v", err)
@@ -431,13 +431,302 @@ func TestGitHubSyncManagerRecoversFromNonFastForwardDetachedAndDirty(t *testing.
 	})
 }
 
+func TestGitHubSyncManagerForcePushToAncestor(t *testing.T) {
+	upstream, work := initUpstreamTemplateRepo(t, map[string]string{
+		"a.yaml": fixtureTemplate("ALPHA"),
+	})
+	commit1 := gitRevParse(t, work, "HEAD")
+
+	storage := newStatefulFixtureCatalog()
+	checkoutDir := filepath.Join(t.TempDir(), "checkout")
+	manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), checkoutDir, "file://"+upstream, "main")
+
+	if _, err := manager.Sync(context.Background(), "fixture"); err != nil {
+		t.Fatalf("sync commit1 failed: %v", err)
+	}
+
+	// Advance upstream to commit2 and sync.
+	commitTemplateRepoFiles(t, work, map[string]string{
+		"a.yaml": fixtureTemplate("ALPHA"),
+		"b.yaml": fixtureTemplate("BETA"),
+	}, "add beta")
+	runTestGit(t, work, "push", "origin", "main")
+	commit2 := gitRevParse(t, work, "HEAD")
+
+	if _, err := manager.Sync(context.Background(), "fixture"); err != nil {
+		t.Fatalf("sync commit2 failed: %v", err)
+	}
+	if _, ok := storage.contents["BETA"]; !ok {
+		t.Fatal("expected BETA after commit2 sync")
+	}
+
+	// Force-push upstream BACKWARDS to ancestor commit1.
+	runTestGit(t, work, "push", "--force", "origin", commit1+":refs/heads/main")
+
+	summary, err := manager.Sync(context.Background(), "fixture")
+	if err != nil {
+		t.Fatalf("sync after force-push to ancestor failed: %v", err)
+	}
+	if summary.OldCommit != commit2 || summary.NewCommit != commit1 {
+		t.Fatalf("expected rewind %s -> %s, got %+v", commit2, commit1, summary)
+	}
+	if gotHead := gitRevParse(t, checkoutDir, "HEAD"); gotHead != commit1 {
+		t.Fatalf("expected local HEAD %s after rewind, got %s", commit1, gotHead)
+	}
+	if summary.TemplatesPruned != 1 || !summary.Changed {
+		t.Fatalf("expected BETA pruned and Changed=true, got %+v", summary)
+	}
+	if _, ok := storage.contents["BETA"]; ok {
+		t.Fatal("expected BETA removed after upstream rewind")
+	}
+}
+
+func TestCheckoutPathSafetyAndOwnership(t *testing.T) {
+	t.Run("invalid repository IDs rejected", func(t *testing.T) {
+		root := t.TempDir()
+		badIDs := []string{"", ".", "..", "../escape", "a/b", `a\b`, "-leading-dash", ".hidden", strings.Repeat("a", 129)}
+		for _, id := range badIDs {
+			if err := ValidateRepositoryID(id); err == nil {
+				t.Errorf("expected ValidateRepositoryID(%q) to fail", id)
+			}
+			if _, _, err := ResolveSafeCheckoutPath(root, id); err == nil {
+				t.Errorf("expected ResolveSafeCheckoutPath(%q) to fail", id)
+			}
+		}
+		for _, id := range []string{"default-sirius-official", "repo_1.2", "A"} {
+			if err := ValidateRepositoryID(id); err != nil {
+				t.Errorf("expected ValidateRepositoryID(%q) to pass, got %v", id, err)
+			}
+		}
+	})
+
+	t.Run("symlink checkout refused without touching target", func(t *testing.T) {
+		upstream, _ := initUpstreamTemplateRepo(t, map[string]string{
+			"a.yaml": fixtureTemplate("ALPHA"),
+		})
+		reposRoot := t.TempDir()
+		victim := t.TempDir()
+		marker := filepath.Join(victim, "keep.txt")
+		if err := os.WriteFile(marker, []byte("precious"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		symlinkPath := filepath.Join(reposRoot, "repo-sym")
+		if err := os.Symlink(victim, symlinkPath); err != nil {
+			t.Fatal(err)
+		}
+
+		storage := newStatefulFixtureCatalog()
+		manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), symlinkPath, "file://"+upstream, "main")
+		manager.SetReposRoot(reposRoot)
+
+		if _, err := manager.Sync(context.Background(), "repo-sym"); err == nil {
+			t.Fatal("expected symlink checkout path to be refused")
+		}
+		data, err := os.ReadFile(marker)
+		if err != nil || string(data) != "precious" {
+			t.Fatalf("victim directory was modified: err=%v data=%q", err, string(data))
+		}
+	})
+
+	t.Run("foreign checkout with symlinked .git re-clones without mutating foreign repo", func(t *testing.T) {
+		upstream, _ := initUpstreamTemplateRepo(t, map[string]string{
+			"a.yaml": fixtureTemplate("EXPECTED"),
+		})
+		foreignRepo := t.TempDir()
+		runTestGit(t, foreignRepo, "init", "--initial-branch=main")
+		foreignMarker := filepath.Join(foreignRepo, "foreign.txt")
+		if err := os.WriteFile(foreignMarker, []byte("do-not-touch"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runTestGit(t, foreignRepo, "add", "foreign.txt")
+		runTestGit(t, foreignRepo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "foreign")
+		foreignHeadBefore := gitRevParse(t, foreignRepo, "HEAD")
+
+		reposRoot := t.TempDir()
+		checkoutDir := filepath.Join(reposRoot, "repo-owned")
+		if err := os.MkdirAll(checkoutDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Point .git inside checkoutDir to the foreign repo's .git directory.
+		if err := os.Symlink(filepath.Join(foreignRepo, ".git"), filepath.Join(checkoutDir, ".git")); err != nil {
+			t.Fatal(err)
+		}
+
+		storage := newStatefulFixtureCatalog()
+		manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), checkoutDir, "file://"+upstream, "main")
+		manager.SetReposRoot(reposRoot)
+
+		summary, err := manager.Sync(context.Background(), "repo-owned")
+		if err != nil {
+			t.Fatalf("expected re-clone recovery, got %v", err)
+		}
+		if summary.TemplatesImported != 1 || storage.contents["EXPECTED"] == "" {
+			t.Fatalf("expected EXPECTED template after fresh re-clone, got %+v", summary)
+		}
+		// Foreign repo must be completely untouched.
+		if gotHead := gitRevParse(t, foreignRepo, "HEAD"); gotHead != foreignHeadBefore {
+			t.Fatalf("foreign repo HEAD mutated: %s != %s", gotHead, foreignHeadBefore)
+		}
+		if data, err := os.ReadFile(foreignMarker); err != nil || string(data) != "do-not-touch" {
+			t.Fatalf("foreign repo file modified: err=%v data=%q", err, string(data))
+		}
+	})
+}
+
+func TestValidateRepositoryURLAndBranchInjection(t *testing.T) {
+	validURLs := []string{
+		"https://github.com/SiriusScan/sirius-agent-modules",
+		"https://github.com/SiriusScan/sirius-agent-modules.git",
+		"ssh://git@github.com/SiriusScan/sirius-agent-modules.git",
+		"git@github.com:SiriusScan/sirius-agent-modules.git",
+		"file:///tmp/repo.git",
+	}
+	for _, u := range validURLs {
+		if err := ValidateRepositoryURL(u); err != nil {
+			t.Errorf("expected valid URL %q, got %v", u, err)
+		}
+	}
+
+	invalidURLs := []string{
+		"",
+		"--upload-pack=sh",
+		"-oProxyCommand=id",
+		"ext::sh -c id",
+		"fd::17/foo",
+		"http://example.com/repo.git",
+		"git://example.com/repo.git",
+		"https://example.com/repo.git --option",
+		"https://example.com/repo\n.git",
+		"https://example.com/a::b",
+		"/tmp/bare-local-path",
+	}
+	for _, u := range invalidURLs {
+		if err := ValidateRepositoryURL(u); err == nil {
+			t.Errorf("expected invalid URL %q to be rejected", u)
+		}
+	}
+
+	validBranches := []string{"main", "release/v1.2", "feat_1-2.3"}
+	for _, b := range validBranches {
+		if err := ValidateBranchName(b); err != nil {
+			t.Errorf("expected valid branch %q, got %v", b, err)
+		}
+	}
+
+	invalidBranches := []string{
+		"",
+		"-main",
+		"--upload-pack=sh",
+		"main..other",
+		"main@{0}",
+		"a//b",
+		"/main",
+		"main/",
+		"main.",
+		".hidden",
+		"dir/.hidden",
+		"main.lock",
+		"dir/ref.lock",
+		"@",
+		"bad~1",
+		"bad^1",
+		"bad:ref",
+		"bad?ref",
+		"bad*ref",
+		"bad[0]",
+		`bad\ref`,
+		"bad branch",
+		"bad\nbranch",
+		"a::b",
+		strings.Repeat("a", 256),
+	}
+	for _, b := range invalidBranches {
+		if err := ValidateBranchName(b); err == nil {
+			t.Errorf("expected invalid branch %q to be rejected", b)
+		}
+	}
+
+	// Ensure Sync rejects injection URLs before creating directories or invoking git.
+	checkoutDir := filepath.Join(t.TempDir(), "inj-repo")
+	manager := NewGitHubSyncManagerWithCatalog(newStatefulFixtureCatalog(), zap.NewNop(), checkoutDir, "--upload-pack=false", "main")
+	if _, err := manager.Sync(context.Background(), "inj-repo"); err == nil {
+		t.Fatal("expected Sync to reject option-injection URL")
+	}
+}
+
+func TestRunGitKillsProcessGroupOnTimeout(t *testing.T) {
+	manager := NewGitHubSyncManagerWithCatalog(newStatefulFixtureCatalog(), zap.NewNop(), filepath.Join(t.TempDir(), "r"), "file:///unused", "main")
+	manager.SetGitTimeout(150 * time.Millisecond)
+
+	start := time.Now()
+	// Spawn a background grandchild holding stdout/stderr open via a shell command;
+	// without process-group kill + WaitDelay, CombinedOutput would hang for 30s.
+	_, err := manager.runGit(context.Background(), "", "", "-c", "alias.hang=!sh -c 'sleep 30 & wait'", "hang")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected timed-out git command to return an error")
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("git cancellation hung for %v waiting on grandchild pipe", elapsed)
+	}
+}
+
+func TestGitHubSyncManagerPrunesOnlyOwnedWithdrawnTemplates(t *testing.T) {
+	upstream, work := initUpstreamTemplateRepo(t, map[string]string{
+		"keep.yaml":   fixtureTemplate("OWNED_KEEP"),
+		"remove.yaml": fixtureTemplate("OWNED_REMOVE"),
+	})
+
+	storage := newStatefulFixtureCatalog()
+	// Seed templates that must NEVER be pruned by repository "fixture".
+	storage.contents["CUSTOM_KEEP"] = "custom-yaml"
+	storage.metadata["CUSTOM_KEEP"] = &TemplateInfo{ID: "CUSTOM_KEEP", IsCustom: true}
+	storage.contents["OTHER_REPO_KEEP"] = "other-yaml"
+	storage.metadata["OTHER_REPO_KEEP"] = &TemplateInfo{ID: "OTHER_REPO_KEEP", Metadata: map[string]string{"repository_id": "other-repo"}}
+	storage.contents["UNOWNED_KEEP"] = "unowned-yaml"
+	storage.metadata["UNOWNED_KEEP"] = &TemplateInfo{ID: "UNOWNED_KEEP", Metadata: map[string]string{}}
+
+	checkoutDir := filepath.Join(t.TempDir(), "checkout")
+	manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), checkoutDir, "file://"+upstream, "main")
+
+	if _, err := manager.Sync(context.Background(), "fixture"); err != nil {
+		t.Fatalf("initial sync failed: %v", err)
+	}
+	if _, ok := storage.contents["OWNED_REMOVE"]; !ok {
+		t.Fatal("expected OWNED_REMOVE after initial sync")
+	}
+
+	// Withdraw OWNED_REMOVE from upstream repository.
+	commitTemplateRepoFiles(t, work, map[string]string{
+		"keep.yaml": fixtureTemplate("OWNED_KEEP"),
+	}, "withdraw OWNED_REMOVE")
+	runTestGit(t, work, "push", "origin", "main")
+
+	summary, err := manager.Sync(context.Background(), "fixture")
+	if err != nil {
+		t.Fatalf("sync after withdrawal failed: %v", err)
+	}
+	if summary.TemplatesPruned != 1 || !summary.Changed {
+		t.Fatalf("expected 1 pruned template and Changed=true, got %+v", summary)
+	}
+	if _, ok := storage.contents["OWNED_REMOVE"]; ok {
+		t.Fatal("expected OWNED_REMOVE to be deleted from catalog")
+	}
+	for _, preserved := range []string{"OWNED_KEEP", "CUSTOM_KEEP", "OTHER_REPO_KEEP", "UNOWNED_KEEP"} {
+		if _, ok := storage.contents[preserved]; !ok {
+			t.Fatalf("expected %s to remain untouched in catalog", preserved)
+		}
+	}
+}
+
 func TestGitHubSyncManagerOfflineFetchKeepsExistingTemplates(t *testing.T) {
 	upstream, _ := initUpstreamTemplateRepo(t, map[string]string{
 		"a.yaml": fixtureTemplate("EXISTING"),
 	})
 	storage := newStatefulFixtureCatalog()
 	checkoutDir := filepath.Join(t.TempDir(), "checkout")
-	manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), checkoutDir, upstream, "main")
+	manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), checkoutDir, "file://"+upstream, "main")
 
 	if _, err := manager.Sync(context.Background(), "fixture"); err != nil {
 		t.Fatalf("initial sync failed: %v", err)
@@ -483,7 +772,7 @@ func TestGitHubSyncManagerHonorsCancelledContext(t *testing.T) {
 	})
 	storage := newStatefulFixtureCatalog()
 	checkoutDir := filepath.Join(t.TempDir(), "checkout")
-	manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), checkoutDir, upstream, "main")
+	manager := NewGitHubSyncManagerWithCatalog(storage, zap.NewNop(), checkoutDir, "file://"+upstream, "main")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -542,6 +831,35 @@ func (s *statefulFixtureCatalog) StoreRepositoryTemplate(_ context.Context, def 
 func (s *statefulFixtureCatalog) UpdateTemplateManifest(_ context.Context, manifest *TemplateManifest) error {
 	s.manifest = *manifest
 	return nil
+}
+
+func (s *statefulFixtureCatalog) ListOwnedRepositoryTemplates(_ context.Context, repoID string) ([]OwnedTemplateSnapshot, error) {
+	var owned []OwnedTemplateSnapshot
+	for id, meta := range s.metadata {
+		if meta == nil || meta.IsCustom || meta.Metadata["repository_id"] != repoID {
+			continue
+		}
+		raw, err := json.Marshal(meta)
+		if err != nil {
+			return nil, err
+		}
+		owned = append(owned, OwnedTemplateSnapshot{ID: id, MetadataSnapshot: string(raw)})
+	}
+	return owned, nil
+}
+
+func (s *statefulFixtureCatalog) DeleteRepositoryTemplate(_ context.Context, id, snapshot string) (bool, error) {
+	meta := s.metadata[id]
+	if meta == nil || meta.IsCustom {
+		return false, nil
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil || string(raw) != snapshot {
+		return false, err
+	}
+	delete(s.contents, id)
+	delete(s.metadata, id)
+	return true, nil
 }
 
 func initUpstreamTemplateRepo(t *testing.T, files map[string]string) (upstreamPath, workPath string) {

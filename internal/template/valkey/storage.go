@@ -126,6 +126,88 @@ redis.call("MSET", KEYS[1], ARGV[2], KEYS[2], ARGV[3], KEYS[3], ARGV[4])
 return 1
 `)
 
+// deleteRepositoryTemplateScript atomically removes a standard template's keys
+// only if its metadata snapshot still matches (guaranteeing ownership by this
+// repository has not changed) and no custom template shadows it.
+var deleteRepositoryTemplateScript = valkey.NewLuaScriptNoSha(`
+local current = redis.call("GET", KEYS[2])
+if current == false or current ~= ARGV[1] then
+    return 0
+end
+if redis.call("EXISTS", KEYS[4]) ~= 0 then
+    return 0
+end
+redis.call("DEL", KEYS[1], KEYS[2], KEYS[3])
+return 1
+`)
+
+// OwnedTemplateSnapshot identifies a standard template currently attributed to
+// a specific repository along with its exact serialized metadata snapshot for
+// CAS-fenced deletion.
+type OwnedTemplateSnapshot struct {
+	ID               string
+	MetadataSnapshot string
+}
+
+func (s *ValKeyTemplateStorage) listOwnedRepositoryTemplates(ctx context.Context, repositoryID string) ([]OwnedTemplateSnapshot, error) {
+	if s.client == nil || repositoryID == "" {
+		return nil, nil
+	}
+
+	cmd := s.client.B().Keys().Pattern(TemplateMetaPrefix + "*").Build()
+	resp := s.client.Do(ctx, cmd)
+	if err := resp.Error(); err != nil {
+		return nil, fmt.Errorf("list template metadata keys: %w", err)
+	}
+	keys, err := resp.AsStrSlice()
+	if err != nil {
+		return nil, fmt.Errorf("decode template metadata keys: %w", err)
+	}
+
+	var owned []OwnedTemplateSnapshot
+	for _, key := range keys {
+		if len(key) <= len(TemplateMetaPrefix) {
+			continue
+		}
+		templateID := key[len(TemplateMetaPrefix):]
+		meta, snapshot, err := s.getTemplateMetadata(ctx, templateID)
+		if err != nil {
+			return nil, fmt.Errorf("read template metadata %q: %w", templateID, err)
+		}
+		if meta == nil || meta.IsCustom {
+			continue
+		}
+		if meta.Metadata["repository_id"] != repositoryID {
+			continue
+		}
+		owned = append(owned, OwnedTemplateSnapshot{
+			ID:               templateID,
+			MetadataSnapshot: snapshot,
+		})
+	}
+	return owned, nil
+}
+
+func (s *ValKeyTemplateStorage) deleteRepositoryTemplate(ctx context.Context, templateID, metadataSnapshot string) (bool, error) {
+	if s.client == nil {
+		return false, fmt.Errorf("ValKey client is nil")
+	}
+	if s.client.Mode() == valkey.ClientModeCluster {
+		return false, fmt.Errorf("repository template keys require a standalone ValKey database for atomic deletes")
+	}
+	keys := []string{
+		TemplateStandardPrefix + templateID,
+		TemplateMetaPrefix + templateID,
+		TemplateVersionPrefix + templateID,
+		TemplateCustomPrefix + templateID,
+	}
+	deleted, err := deleteRepositoryTemplateScript.Exec(ctx, s.client, keys, []string{metadataSnapshot}).AsInt64()
+	if err != nil {
+		return false, fmt.Errorf("delete repository template %q: %w", templateID, err)
+	}
+	return deleted == 1, nil
+}
+
 func (s *ValKeyTemplateStorage) storeRepositoryTemplate(ctx context.Context, template *types.Template, content []byte, repositoryID, metadataSnapshot string) error {
 	if s.client == nil {
 		return fmt.Errorf("ValKey client is nil")
