@@ -16,6 +16,8 @@ This is the server component of a simple gRPC-based Hello World application that
 The server can be configured via environment variables:
 
 - `SERVER_ADDRESS`: The address and port to listen on (default: `:50051`)
+- `AGENT_TEMPLATE_SYNC_INTERVAL`: Interval between periodic template repository syncs as a Go duration (default: `1h`; `0` disables periodic sync)
+- `AGENT_TEMPLATE_AUTO_SYNC`: Enable or disable periodic template repository sync (`true` by default; set `false` for air-gapped installs; startup sync behavior is unchanged)
 
 ## Prerequisites
 
