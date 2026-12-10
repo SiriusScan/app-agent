@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -26,10 +27,11 @@ import (
 )
 
 type fakeRepoManifestStore struct {
-	mu       sync.Mutex
-	manifest string
-	exists   bool
-	catalog  *fakeServerTemplateCatalog
+	mu        sync.Mutex
+	manifest  string
+	exists    bool
+	catalog   *fakeServerTemplateCatalog
+	beforeCAS func(f *fakeRepoManifestStore)
 }
 
 func newFakeRepoManifestStore(repos []Repository, catalog *fakeServerTemplateCatalog) *fakeRepoManifestStore {
@@ -54,12 +56,50 @@ func (f *fakeRepoManifestStore) GetManifest(_ context.Context) (string, bool, er
 	return f.manifest, f.exists, nil
 }
 
-func (f *fakeRepoManifestStore) SetManifest(_ context.Context, data string) error {
+func (f *fakeRepoManifestStore) SetManifestIfAbsent(_ context.Context, data string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.exists {
+		return false, nil
+	}
 	f.manifest = data
 	f.exists = true
-	return nil
+	return true, nil
+}
+
+func (f *fakeRepoManifestStore) CompareAndSetManifest(_ context.Context, expected, next string) (bool, error) {
+	f.mu.Lock()
+	hook := f.beforeCAS
+	f.beforeCAS = nil
+	f.mu.Unlock()
+
+	if hook != nil {
+		hook(f)
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.exists || f.manifest != expected {
+		return false, nil
+	}
+	f.manifest = next
+	return true, nil
+}
+
+func (f *fakeRepoManifestStore) mutateManifest(t *testing.T, fn func(*RepositoryManifest)) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var m RepositoryManifest
+	if err := json.Unmarshal([]byte(f.manifest), &m); err != nil {
+		t.Fatal(err)
+	}
+	fn(&m)
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.manifest = string(raw)
 }
 
 func (f *fakeRepoManifestStore) CountStandardTemplates(_ context.Context) (int, error) {
@@ -138,19 +178,90 @@ func (c *fakeServerTemplateCatalog) UpdateTemplateManifest(_ context.Context, ma
 	return nil
 }
 
+func (c *fakeServerTemplateCatalog) ListOwnedRepositoryTemplates(_ context.Context, repoID string) ([]templatevalkey.OwnedTemplateSnapshot, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var owned []templatevalkey.OwnedTemplateSnapshot
+	for id, meta := range c.metadata {
+		if meta == nil || meta.IsCustom || meta.Metadata["repository_id"] != repoID {
+			continue
+		}
+		raw, err := json.Marshal(meta)
+		if err != nil {
+			return nil, err
+		}
+		owned = append(owned, templatevalkey.OwnedTemplateSnapshot{ID: id, MetadataSnapshot: string(raw)})
+	}
+	return owned, nil
+}
+
+func (c *fakeServerTemplateCatalog) DeleteRepositoryTemplate(_ context.Context, id, snapshot string) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	meta := c.metadata[id]
+	if meta == nil || meta.IsCustom {
+		return false, nil
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil || string(raw) != snapshot {
+		return false, err
+	}
+	delete(c.contents, id)
+	delete(c.metadata, id)
+	return true, nil
+}
+
 type recordingAgentStream struct {
 	pb.HelloService_ConnectStreamServer
-	mu       sync.Mutex
-	commands []string
+	mu          sync.Mutex
+	commands    []string
+	failNext    bool
+	sendErr     error
+	onSend      func() error
+	activeSends atomic.Int32
+	maxActive   atomic.Int32
 }
 
 func (s *recordingAgentStream) Send(msg *pb.ServerMessage) error {
+	cur := s.activeSends.Add(1)
+	for {
+		prev := s.maxActive.Load()
+		if cur <= prev || s.maxActive.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer s.activeSends.Add(-1)
+
+	s.mu.Lock()
+	hook := s.onSend
+	fail := s.failNext
+	err := s.sendErr
+	s.mu.Unlock()
+
+	if hook != nil {
+		if hookErr := hook(); hookErr != nil {
+			return hookErr
+		}
+	}
+	if fail {
+		if err != nil {
+			return err
+		}
+		return errors.New("simulated stream send failure")
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if req := msg.GetCommand(); req != nil {
 		s.commands = append(s.commands, req.Command)
 	}
 	return nil
+}
+
+func (s *recordingAgentStream) setFail(fail bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failNext = fail
 }
 
 func (s *recordingAgentStream) commandCount() int {
@@ -161,12 +272,16 @@ func (s *recordingAgentStream) commandCount() int {
 
 func newTestServerWithAgent(logger *zap.Logger) (*Server, *recordingAgentStream) {
 	stream := &recordingAgentStream{}
+	syncCtx, syncCancel := context.WithCancel(context.Background())
 	srv := &Server{
 		logger:          logger,
 		config:          &config.ServerConfig{},
 		agents:          map[string]pb.HelloService_ConnectStreamServer{"agent-1": stream},
+		agentSendMu:     make(map[string]*sync.Mutex),
 		commands:        make(map[string]*CommandStatus),
 		pendingCommands: make(map[string]string),
+		syncCtx:         syncCtx,
+		syncCancel:      syncCancel,
 	}
 	return srv, stream
 }
@@ -182,7 +297,7 @@ func initTempUpstreamGitRepo(t *testing.T, files map[string]string) (upstreamPat
 	workPath = filepath.Join(root, "work")
 
 	runRepoTestGit(t, root, "init", "--bare", "--initial-branch=main", upstreamPath)
-	runRepoTestGit(t, root, "clone", upstreamPath, workPath)
+	runRepoTestGit(t, root, "clone", "file://"+upstreamPath, workPath)
 	runRepoTestGit(t, workPath, "checkout", "-B", "main")
 	commitTempRepoFiles(t, workPath, files, "initial commit")
 	runRepoTestGit(t, workPath, "push", "-u", "origin", "main")
@@ -255,7 +370,9 @@ func newTestRepositoryManager(
 	store := newFakeRepoManifestStore(repos, catalog)
 	basePath := filepath.Join(t.TempDir(), "repos")
 	rm := newRepositoryManagerWithStore(store, logger, basePath, srv, func(_, repoPath, repoURL, branch string) repoSyncer {
-		return templatevalkey.NewGitHubSyncManagerWithCatalog(catalog, logger, repoPath, repoURL, branch)
+		mgr := templatevalkey.NewGitHubSyncManagerWithCatalog(catalog, logger, repoPath, repoURL, branch)
+		mgr.SetReposRoot(basePath)
+		return mgr
 	})
 	return rm, catalog, store
 }
@@ -272,7 +389,7 @@ func TestPeriodicSyncPicksUpNewTemplateCommitAndNotifiesOnlyOnChange(t *testing.
 	rm, catalog, _ := newTestRepositoryManager(t, []Repository{{
 		ID:      "default-sirius-official",
 		Name:    "Sirius Official",
-		URL:     upstream,
+		URL:     "file://" + upstream,
 		Branch:  "main",
 		Enabled: true,
 		Status:  "never_synced",
@@ -357,7 +474,7 @@ func TestRepositoryManagerRecoversNonFastForwardForcePush(t *testing.T) {
 	rm, catalog, _ := newTestRepositoryManager(t, []Repository{{
 		ID:      "repo-ff",
 		Name:    "FF Test",
-		URL:     upstream,
+		URL:     "file://" + upstream,
 		Branch:  "main",
 		Enabled: true,
 		Status:  "never_synced",
@@ -400,7 +517,7 @@ type blockingSyncer struct {
 	totalCalls atomic.Int32
 }
 
-func (b *blockingSyncer) Sync(ctx context.Context, repoID string) (*templatevalkey.SyncSummary, error) {
+func (b *blockingSyncer) SyncWithPrePublishCheck(ctx context.Context, repoID string, _ func(context.Context) error) (*templatevalkey.SyncSummary, error) {
 	call := b.totalCalls.Add(1)
 	cur := b.active.Add(1)
 	for {
@@ -510,7 +627,7 @@ func TestServerPeriodicSyncDisabledByIntervalZeroAndAutoSyncFalse(t *testing.T) 
 				Enabled: true,
 			}}, catalog)
 			rm := newRepositoryManagerWithStore(store, zap.NewNop(), t.TempDir(), nil, func(_, _, _, _ string) repoSyncer {
-				return syncerFunc(func(_ context.Context, repoID string) (*templatevalkey.SyncSummary, error) {
+				return syncerFunc(func(_ context.Context, repoID string, _ func(context.Context) error) (*templatevalkey.SyncSummary, error) {
 					calls.Add(1)
 					return &templatevalkey.SyncSummary{RepoID: repoID}, nil
 				})
@@ -542,7 +659,7 @@ func TestRepositoryManagerOfflineFetchKeepsExistingTemplatesAndMarksStale(t *tes
 	rm, catalog, _ := newTestRepositoryManager(t, []Repository{{
 		ID:      "repo-offline",
 		Name:    "Offline Test",
-		URL:     upstream,
+		URL:     "file://" + upstream,
 		Branch:  "main",
 		Enabled: true,
 		Status:  "never_synced",
@@ -602,7 +719,7 @@ func TestRepositoryManagerNeverSyncedOfflineFetchMarksError(t *testing.T) {
 	rm, _, _ := newTestRepositoryManager(t, []Repository{{
 		ID:      "repo-never",
 		Name:    "Never Synced",
-		URL:     missingRemote,
+		URL:     "file://" + missingRemote,
 		Branch:  "main",
 		Enabled: true,
 		Status:  "never_synced",
@@ -629,7 +746,7 @@ func TestRepositoryManagerValidationFailureMarksErrorAndKeepsPreviousTemplates(t
 	rm, catalog, _ := newTestRepositoryManager(t, []Repository{{
 		ID:      "repo-invalid",
 		Name:    "Invalid Upstream Test",
-		URL:     upstream,
+		URL:     "file://" + upstream,
 		Branch:  "main",
 		Enabled: true,
 		Status:  "never_synced",
@@ -671,8 +788,380 @@ func TestRepositoryManagerValidationFailureMarksErrorAndKeepsPreviousTemplates(t
 	}
 }
 
-type syncerFunc func(ctx context.Context, repoID string) (*templatevalkey.SyncSummary, error)
+func TestRepositoryManagerRejectsUnsafeIDsAndSymlinkCheckout(t *testing.T) {
+	upstream, _ := initTempUpstreamGitRepo(t, map[string]string{
+		"a.yaml": neutralFixtureTemplate("ALPHA"),
+	})
+	rm, _, _ := newTestRepositoryManager(t, []Repository{{
+		ID:      "../escape",
+		Name:    "Traversal",
+		URL:     "file://" + upstream,
+		Branch:  "main",
+		Enabled: true,
+	}}, zap.NewNop(), nil)
 
-func (f syncerFunc) Sync(ctx context.Context, repoID string) (*templatevalkey.SyncSummary, error) {
-	return f(ctx, repoID)
+	if err := rm.SyncRepository(context.Background(), "../escape"); err == nil {
+		t.Fatal("expected SyncRepository to reject path-traversal repo ID")
+	}
+	if err := rm.DeleteRepository(context.Background(), "../escape"); err == nil {
+		t.Fatal("expected DeleteRepository to reject path-traversal repo ID")
+	}
+
+	// Create a symlink checkout directly under basePath and verify DeleteRepository refuses it.
+	victim := t.TempDir()
+	marker := filepath.Join(victim, "stay.txt")
+	if err := os.WriteFile(marker, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(rm.basePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(rm.basePath, "sym-repo")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rm.DeleteRepository(context.Background(), "sym-repo"); err == nil {
+		t.Fatal("expected DeleteRepository to refuse symlink checkout")
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "keep" {
+		t.Fatalf("victim directory altered: err=%v data=%q", err, string(data))
+	}
+}
+
+func TestRepositoryManagerRetriesPendingNotificationAfterFailure(t *testing.T) {
+	upstream, _ := initTempUpstreamGitRepo(t, map[string]string{
+		"a.yaml": neutralFixtureTemplate("ALPHA"),
+	})
+
+	srv, agentStream := newTestServerWithAgent(zap.NewNop())
+	agentStream.setFail(true)
+
+	rm, _, _ := newTestRepositoryManager(t, []Repository{{
+		ID:      "repo-retry",
+		Name:    "Notify Retry",
+		URL:     "file://" + upstream,
+		Branch:  "main",
+		Enabled: true,
+		Status:  "never_synced",
+	}}, zap.NewNop(), srv)
+
+	// First sync imports ALPHA, but notification fails -> pending stays set.
+	if err := rm.SyncRepository(context.Background(), "repo-retry"); err != nil {
+		t.Fatalf("first sync failed: %v", err)
+	}
+	if got := agentStream.commandCount(); got != 0 {
+		t.Fatalf("expected 0 delivered commands on failed send, got %d", got)
+	}
+
+	// Agent recovers. Second sync has NO upstream changes, yet retries pending notify.
+	agentStream.setFail(false)
+	if err := rm.SyncRepository(context.Background(), "repo-retry"); err != nil {
+		t.Fatalf("second sync failed: %v", err)
+	}
+	if got := agentStream.commandCount(); got != 1 {
+		t.Fatalf("expected pending notification retried and delivered once, got %d", got)
+	}
+
+	// Third unchanged sync must NOT re-notify now that pending was cleared.
+	if err := rm.SyncRepository(context.Background(), "repo-retry"); err != nil {
+		t.Fatalf("third sync failed: %v", err)
+	}
+	if got := agentStream.commandCount(); got != 1 {
+		t.Fatalf("expected no duplicate notification after pending cleared, got %d", got)
+	}
+}
+
+func TestBlockedAgentDoesNotHoldRepoLockOrHangStop(t *testing.T) {
+	upstream, _ := initTempUpstreamGitRepo(t, map[string]string{
+		"a.yaml": neutralFixtureTemplate("ALPHA"),
+	})
+
+	blockedRelease := make(chan struct{})
+	defer close(blockedRelease)
+	sendEntered := make(chan struct{})
+	var lockAcquiredDuringNotify atomic.Bool
+
+	stalledStream := &recordingAgentStream{}
+	healthyStream := &recordingAgentStream{}
+
+	syncCtx, syncCancel := context.WithCancel(context.Background())
+	srv := &Server{
+		logger:             zap.NewNop(),
+		config:             &config.ServerConfig{TemplateSyncInterval: "1h", TemplateAutoSync: "true"},
+		agents:             map[string]pb.HelloService_ConnectStreamServer{"stalled": stalledStream, "healthy": healthyStream},
+		agentSendMu:        make(map[string]*sync.Mutex),
+		commands:           make(map[string]*CommandStatus),
+		pendingCommands:    make(map[string]string),
+		syncCtx:            syncCtx,
+		syncCancel:         syncCancel,
+		agentNotifyTimeout: 80 * time.Millisecond,
+	}
+
+	rm, _, _ := newTestRepositoryManager(t, []Repository{{
+		ID:      "repo-notify",
+		Name:    "Blocked Agent Test",
+		URL:     "file://" + upstream,
+		Branch:  "main",
+		Enabled: true,
+		Status:  "never_synced",
+	}}, zap.NewNop(), srv)
+
+	var once sync.Once
+	stalledStream.onSend = func() error {
+		// Verify the per-repository lock is NOT held while notifying agents.
+		if release, ok := rm.tryAcquireRepoLock("repo-notify"); ok {
+			lockAcquiredDuringNotify.Store(true)
+			release()
+		}
+		once.Do(func() { close(sendEntered) })
+		<-blockedRelease
+		return nil
+	}
+
+	start := time.Now()
+	if err := rm.SyncRepository(context.Background(), "repo-notify"); err != nil {
+		t.Fatalf("sync failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("sync waited too long on stalled agent: %v", elapsed)
+	}
+	<-sendEntered
+	if !lockAcquiredDuringNotify.Load() {
+		t.Fatal("repository lock was still held while notifying agents")
+	}
+	if got := healthyStream.commandCount(); got != 1 {
+		t.Fatalf("expected healthy agent to still be notified, got %d", got)
+	}
+
+	// Verify Server.Stop returns promptly even if a notification is blocked on a stalled stream.
+	stalledStream2 := &recordingAgentStream{}
+	stopEntered := make(chan struct{})
+	stalledStream2.onSend = func() error {
+		close(stopEntered)
+		<-blockedRelease
+		return nil
+	}
+	srv.agentsMutex.Lock()
+	srv.agents = map[string]pb.HelloService_ConnectStreamServer{"stalled-2": stalledStream2}
+	srv.agentNotifyTimeout = 10 * time.Second
+	srv.agentsMutex.Unlock()
+
+	srv.repositoryManager = rm
+	srv.periodicSyncDone = rm.StartPeriodicSync(srv.syncCtx, time.Hour)
+
+	notifyDone := make(chan bool, 1)
+	go func() {
+		notifyDone <- rm.notifyAgents(srv.syncCtx)
+	}()
+	<-stopEntered
+
+	stopDone := make(chan struct{})
+	go func() {
+		srv.Stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Server.Stop hung on a blocked agent stream")
+	}
+	select {
+	case delivered := <-notifyDone:
+		if delivered {
+			t.Fatal("expected notifyAgents to report incomplete delivery on shutdown")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("notifyAgents did not return on Server.Stop cancellation")
+	}
+
+	// Verify concurrent sends on the same stream are strictly serialized.
+	serStream := &recordingAgentStream{
+		onSend: func() error {
+			time.Sleep(15 * time.Millisecond)
+			return nil
+		},
+	}
+	serSrv := &Server{
+		logger:          zap.NewNop(),
+		agents:          map[string]pb.HelloService_ConnectStreamServer{"a": serStream},
+		agentSendMu:     make(map[string]*sync.Mutex),
+		commands:        make(map[string]*CommandStatus),
+		pendingCommands: make(map[string]string),
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = serSrv.SendCommandToAgent("a", "internal:template sync")
+		}()
+	}
+	wg.Wait()
+	if got := serStream.maxActive.Load(); got != 1 {
+		t.Fatalf("expected serialized stream.Send (maxActive==1), got %d", got)
+	}
+}
+
+func TestMultiRepoUnchangedDoesNotTriggerFalseChangeEvents(t *testing.T) {
+	upstreamA, _ := initTempUpstreamGitRepo(t, map[string]string{
+		"a1.yaml": neutralFixtureTemplate("REPOA-1"),
+	})
+	upstreamB, _ := initTempUpstreamGitRepo(t, map[string]string{
+		"b1.yaml": neutralFixtureTemplate("REPOB-1"),
+		"b2.yaml": neutralFixtureTemplate("REPOB-2"),
+		"b3.yaml": neutralFixtureTemplate("REPOB-3"),
+	})
+
+	srv, agentStream := newTestServerWithAgent(zap.NewNop())
+	rm, _, _ := newTestRepositoryManager(t, []Repository{
+		{ID: "repo-a", Name: "Repo A", URL: "file://" + upstreamA, Branch: "main", Enabled: true, Status: "never_synced"},
+		{ID: "repo-b", Name: "Repo B", URL: "file://" + upstreamB, Branch: "main", Enabled: true, Status: "never_synced"},
+	}, zap.NewNop(), srv)
+
+	// Initial sync imports both repos -> 2 notifications.
+	if err := rm.SyncAllRepositories(context.Background()); err != nil {
+		t.Fatalf("initial multi-repo sync failed: %v", err)
+	}
+	if got := agentStream.commandCount(); got != 2 {
+		t.Fatalf("expected 2 initial notifications (one per repo), got %d", got)
+	}
+
+	// Subsequent unchanged syncs with differing per-repo counts must NOT broadcast again.
+	for i := 0; i < 3; i++ {
+		if err := rm.SyncAllRepositories(context.Background()); err != nil {
+			t.Fatalf("unchanged sync #%d failed: %v", i+1, err)
+		}
+	}
+	if got := agentStream.commandCount(); got != 2 {
+		t.Fatalf("expected 0 false change broadcasts across multiple repos, got %d total notifications", got)
+	}
+}
+
+func TestRepositoryManagerStatusCASRespectsConcurrentAPIDisableAndDelete(t *testing.T) {
+	t.Run("API disables repository during fetch", func(t *testing.T) {
+		upstream, _ := initTempUpstreamGitRepo(t, map[string]string{
+			"a.yaml": neutralFixtureTemplate("ALPHA"),
+		})
+		srv, agentStream := newTestServerWithAgent(zap.NewNop())
+		catalog := newFakeServerTemplateCatalog()
+		store := newFakeRepoManifestStore([]Repository{{
+			ID:      "repo-race",
+			Name:    "Race Repo",
+			URL:     "file://" + upstream,
+			Branch:  "main",
+			Enabled: true,
+			Status:  "never_synced",
+		}}, catalog)
+		basePath := filepath.Join(t.TempDir(), "repos")
+		rm := newRepositoryManagerWithStore(store, zap.NewNop(), basePath, srv, func(_, repoPath, repoURL, branch string) repoSyncer {
+			realMgr := templatevalkey.NewGitHubSyncManagerWithCatalog(catalog, zap.NewNop(), repoPath, repoURL, branch)
+			realMgr.SetReposRoot(basePath)
+			return syncerFunc(func(ctx context.Context, repoID string, prePublish func(context.Context) error) (*templatevalkey.SyncSummary, error) {
+				// Simulate concurrent API disabling the repository mid-fetch.
+				store.mutateManifest(t, func(m *RepositoryManifest) {
+					m.Repositories[0].Enabled = false
+				})
+				return realMgr.SyncWithPrePublishCheck(ctx, repoID, prePublish)
+			})
+		})
+
+		if err := rm.SyncRepository(context.Background(), "repo-race"); err != nil {
+			t.Fatalf("expected disabled-mid-sync to abort cleanly, got %v", err)
+		}
+		if _, ok := catalog.hasTemplate("ALPHA"); ok {
+			t.Fatal("disabled repository should not have published templates")
+		}
+		if got := agentStream.commandCount(); got != 0 {
+			t.Fatalf("expected 0 notifications for disabled repository, got %d", got)
+		}
+		repos, err := rm.LoadRepositories(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if repos[0].Enabled {
+			t.Fatal("CAS status write flipped Enabled back to true")
+		}
+	})
+
+	t.Run("API deletes repository during fetch", func(t *testing.T) {
+		upstream, _ := initTempUpstreamGitRepo(t, map[string]string{
+			"a.yaml": neutralFixtureTemplate("ALPHA"),
+		})
+		srv, agentStream := newTestServerWithAgent(zap.NewNop())
+		catalog := newFakeServerTemplateCatalog()
+		store := newFakeRepoManifestStore([]Repository{{
+			ID:      "repo-del",
+			Name:    "Delete Repo",
+			URL:     "file://" + upstream,
+			Branch:  "main",
+			Enabled: true,
+			Status:  "never_synced",
+		}}, catalog)
+		basePath := filepath.Join(t.TempDir(), "repos")
+		rm := newRepositoryManagerWithStore(store, zap.NewNop(), basePath, srv, func(_, repoPath, repoURL, branch string) repoSyncer {
+			realMgr := templatevalkey.NewGitHubSyncManagerWithCatalog(catalog, zap.NewNop(), repoPath, repoURL, branch)
+			realMgr.SetReposRoot(basePath)
+			return syncerFunc(func(ctx context.Context, repoID string, prePublish func(context.Context) error) (*templatevalkey.SyncSummary, error) {
+				// Simulate concurrent API deleting the repository mid-fetch.
+				store.mutateManifest(t, func(m *RepositoryManifest) {
+					m.Repositories = nil
+				})
+				return realMgr.SyncWithPrePublishCheck(ctx, repoID, prePublish)
+			})
+		})
+
+		if err := rm.SyncRepository(context.Background(), "repo-del"); err != nil {
+			t.Fatalf("expected deleted-mid-sync to abort cleanly, got %v", err)
+		}
+		if _, ok := catalog.hasTemplate("ALPHA"); ok {
+			t.Fatal("deleted repository should not have published templates")
+		}
+		if got := agentStream.commandCount(); got != 0 {
+			t.Fatalf("expected 0 notifications for deleted repository, got %d", got)
+		}
+		repos, err := rm.LoadRepositories(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(repos) != 0 {
+			t.Fatalf("deleted repository was re-added by status write: %+v", repos)
+		}
+	})
+
+	t.Run("CAS retries and preserves concurrent sibling edit", func(t *testing.T) {
+		upstream, _ := initTempUpstreamGitRepo(t, map[string]string{
+			"a.yaml": neutralFixtureTemplate("ALPHA"),
+		})
+		rm, _, store := newTestRepositoryManager(t, []Repository{
+			{ID: "repo-1", Name: "One", URL: "file://" + upstream, Branch: "main", Enabled: true, Status: "never_synced"},
+			{ID: "repo-2", Name: "Two", URL: "https://example.com/two.git", Branch: "main", Enabled: true, Status: "never_synced"},
+		}, zap.NewNop(), nil)
+
+		// Inject a concurrent API edit to repo-2 right before the CAS write.
+		store.beforeCAS = func(f *fakeRepoManifestStore) {
+			f.mutateManifest(t, func(m *RepositoryManifest) {
+				m.Repositories[1].Name = "Renamed By API"
+				m.Repositories[1].Enabled = false
+			})
+		}
+
+		if err := rm.SyncRepository(context.Background(), "repo-1"); err != nil {
+			t.Fatalf("sync with CAS contention failed: %v", err)
+		}
+		repos, err := rm.LoadRepositories(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if repos[0].Status != "synced" {
+			t.Fatalf("expected repo-1 synced, got %q", repos[0].Status)
+		}
+		if repos[1].Name != "Renamed By API" || repos[1].Enabled {
+			t.Fatalf("concurrent API edit to sibling repo was lost: %+v", repos[1])
+		}
+	})
+}
+
+type syncerFunc func(ctx context.Context, repoID string, prePublishCheck func(context.Context) error) (*templatevalkey.SyncSummary, error)
+
+func (f syncerFunc) SyncWithPrePublishCheck(ctx context.Context, repoID string, prePublishCheck func(context.Context) error) (*templatevalkey.SyncSummary, error) {
+	return f(ctx, repoID, prePublishCheck)
 }
