@@ -9,7 +9,6 @@ import (
 
 	"github.com/SiriusScan/app-agent/internal/agent"
 	"github.com/SiriusScan/app-agent/internal/config"
-	"github.com/SiriusScan/app-agent/internal/debugtrace"
 	"github.com/SiriusScan/app-agent/internal/repository"
 	templateagent "github.com/SiriusScan/app-agent/internal/template/agent"
 	"go.uber.org/zap"
@@ -40,14 +39,6 @@ func NewRunner(cfg *config.AgentConfig, logger *zap.Logger) *Runner {
 }
 
 func (r *Runner) Start(ctx context.Context) error {
-	// #region agent log
-	debugtrace.Log("pre-fix", "H2,H4", "internal/family/sirius/connector/runner.go:42", "connector_runner_start", map[string]interface{}{
-		"agentId":       r.cfg.AgentID,
-		"serverAddress": r.cfg.ServerAddress,
-		"tokenFilePath": r.cfg.TokenFilePath,
-		"hasToken":      r.cfg.AuthToken != "",
-	})
-	// #endregion
 	r.mu.Lock()
 	if r.started || r.starting {
 		r.mu.Unlock()
@@ -99,17 +90,6 @@ func (r *Runner) Start(ctx context.Context) error {
 			r.lastErr = err
 			r.mu.Unlock()
 		}
-		// #region agent log
-		debugtrace.Log("pre-fix", "H2,H4,H5", "internal/family/sirius/connector/runner.go:92", "connector_wait_for_commands_exit", map[string]interface{}{
-			"agentId": r.cfg.AgentID,
-			"error": func() string {
-				if err != nil {
-					return err.Error()
-				}
-				return ""
-			}(),
-		})
-		// #endregion
 		select {
 		case r.errCh <- err:
 		default:

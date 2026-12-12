@@ -13,7 +13,6 @@ import (
 
 	"github.com/SiriusScan/app-agent/internal/commands"
 	"github.com/SiriusScan/app-agent/internal/config"
-	"github.com/SiriusScan/app-agent/internal/debugtrace"
 	siriusruntime "github.com/SiriusScan/app-agent/internal/family/sirius/runtime"
 	"github.com/SiriusScan/app-agent/internal/shell"
 	templateagent "github.com/SiriusScan/app-agent/internal/template/agent"
@@ -121,25 +120,11 @@ func (a *Agent) WaitForCommands(ctx context.Context) error {
 	}
 
 	a.logger.Info("Starting to wait for commands on established stream")
-	// #region agent log
-	debugtrace.Log("pre-fix", "H1,H2,H4", "internal/agent/agent.go:125", "wait_for_commands_enter", map[string]interface{}{
-		"agentId":       a.config.AgentID,
-		"serverAddress": a.config.ServerAddress,
-		"tokenFilePath": a.config.TokenFilePath,
-		"hasToken":      a.authToken != "",
-	})
-	// #endregion
 
 	// ── Send initial heartbeat with auth token ────────────────────────────
 	// The server expects the very first message to contain the agent_id
 	// and (optionally) the auth_token for authentication.
 	if err := a.sendAuthenticatedHeartbeat(ctx); err != nil {
-		// #region agent log
-		debugtrace.Log("pre-fix", "H1,H2,H4", "internal/agent/agent.go:136", "initial_heartbeat_failed", map[string]interface{}{
-			"agentId": a.config.AgentID,
-			"error":   err.Error(),
-		})
-		// #endregion
 		return fmt.Errorf("failed to send initial authenticated heartbeat: %w", err)
 	}
 
@@ -149,14 +134,6 @@ func (a *Agent) WaitForCommands(ctx context.Context) error {
 	welcomeMsg, err := a.transport.Stream().Recv()
 	if err != nil {
 		a.logger.Error("Error receiving welcome message from server", zap.Error(err))
-		// #region agent log
-		debugtrace.Log("pre-fix", "H1,H3,H4", "internal/agent/agent.go:147", "welcome_receive_failed", map[string]interface{}{
-			"agentId":       a.config.AgentID,
-			"tokenFilePath": a.config.TokenFilePath,
-			"hasToken":      a.authToken != "",
-			"error":         err.Error(),
-		})
-		// #endregion
 		if strings.Contains(err.Error(), "agent token validation failed") {
 			a.logger.Error(
 				"Server rejected the persisted auth token — common after switching Sirius engines, resetting Valkey, or using Docker Sirius. Clear the token and reconnect so the engine can issue a new one.",
@@ -177,15 +154,6 @@ func (a *Agent) WaitForCommands(ctx context.Context) error {
 				zap.Error(err))
 		}
 	}
-	// #region agent log
-	debugtrace.Log("pre-fix", "H1,H3,H5", "internal/agent/agent.go:170", "welcome_received", map[string]interface{}{
-		"agentId":         a.config.AgentID,
-		"messageType":     int32(welcomeMsg.GetType()),
-		"command":         welcomeMsg.GetCommand().GetCommand(),
-		"authTokenIssued": welcomeMsg.GetAuthToken() != "",
-		"tokenFilePath":   a.config.TokenFilePath,
-	})
-	// #endregion
 
 	// Process the welcome message content (usually an internal:status command).
 	a.processServerMessage(ctx, welcomeMsg)

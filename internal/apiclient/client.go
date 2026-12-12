@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SiriusScan/app-agent/internal/debugtrace"
 	"github.com/SiriusScan/go-api/sirius"
 	"github.com/SiriusScan/go-api/sirius/postgres/models"
 )
@@ -34,11 +33,6 @@ func serviceAPIKey() (string, error) {
 	for _, envName := range serviceAPIKeyEnvNames {
 		key := strings.TrimSpace(os.Getenv(envName))
 		if key != "" {
-			// #region agent log
-			debugtrace.Log("pre-fix", "H3,H5", "internal/apiclient/client.go:34", "service_api_key_from_env", map[string]interface{}{
-				"envName": envName,
-			})
-			// #endregion
 			return key, nil
 		}
 	}
@@ -49,32 +43,13 @@ func serviceAPIKey() (string, error) {
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
-			// #region agent log
-			debugtrace.Log("pre-fix", "H3,H5", "internal/apiclient/client.go:47", "service_api_key_file_read_failed", map[string]interface{}{
-				"envName": envName,
-				"path":    path,
-				"error":   err.Error(),
-			})
-			// #endregion
 			continue
 		}
 		key := strings.TrimSpace(string(data))
 		if key != "" {
-			// #region agent log
-			debugtrace.Log("pre-fix", "H3,H5", "internal/apiclient/client.go:57", "service_api_key_from_file", map[string]interface{}{
-				"envName": envName,
-				"path":    path,
-			})
-			// #endregion
 			return key, nil
 		}
 	}
-	// #region agent log
-	debugtrace.Log("pre-fix", "H3,H5", "internal/apiclient/client.go:65", "service_api_key_missing", map[string]interface{}{
-		"acceptedEnvVars":     serviceAPIKeyEnvNames,
-		"acceptedFileEnvVars": serviceAPIKeyFileEnvNames,
-	})
-	// #endregion
 	return "", fmt.Errorf(
 		"service API key is required for agent API calls (set one of: %s or file variants: %s)",
 		strings.Join(serviceAPIKeyEnvNames, ", "),

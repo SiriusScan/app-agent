@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/SiriusScan/app-agent/enrollment"
-	"github.com/SiriusScan/app-agent/internal/debugtrace"
 	valkey "github.com/valkey-io/valkey-go"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -117,8 +116,10 @@ type Server struct {
 	commands      map[string]*CommandStatus
 
 	// Queue processing
+	queueMutex  sync.Mutex
 	queueCtx    context.Context
 	queueCancel context.CancelFunc
+	queueDone   chan struct{}
 	// Optional per-server reply transport for isolated command-routing tests.
 	commandReplyPublisher func(queueName, message string, private bool) error
 
@@ -668,10 +669,17 @@ func (s *Server) handleTemplateSyncRequest(agentID string, syncReq *pb.TemplateS
 // StartQueueProcessor starts listening for commands on the agent queue
 func (s *Server) StartQueueProcessor(ctx context.Context) {
 	s.logger.Info("Starting agent queue processor")
-	s.queueCtx, s.queueCancel = context.WithCancel(ctx)
+	queueCtx, queueCancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	s.queueMutex.Lock()
+	s.queueCtx = queueCtx
+	s.queueCancel = queueCancel
+	s.queueDone = done
+	s.queueMutex.Unlock()
 
 	go func() {
-		queue.Listen(AGENT_COMMAND_QUEUE, s.processQueueCommand)
+		defer close(done)
+		queue.ListenWithRetry(queueCtx, AGENT_COMMAND_QUEUE, s.processQueueCommand)
 		s.logger.Info("Agent queue processor stopped")
 	}()
 }
@@ -684,24 +692,9 @@ func (s *Server) handleListAgents(cmd CommandMessage) {
 		agentIDs = append(agentIDs, id)
 	}
 	s.agentsMutex.RUnlock()
-	// #region agent log
-	debugtrace.Log("ui-pre-fix", "H6,H9", "internal/server/server.go:701", "server_handle_list_agents", map[string]interface{}{
-		"count": agentIDsCount(agentIDs),
-		"ids":   agentIDs,
-	})
-	// #endregion
 
 	s.replyToCommand(cmd, agentIDs)
 	s.logger.Info("Sent agent list response", zap.Strings("agents", agentIDs))
-	// #region agent log
-	debugtrace.Log("ui-pre-fix", "H6,H9", "internal/server/server.go:720", "server_sent_agent_list_response", map[string]interface{}{
-		"agents": agentIDs,
-	})
-	// #endregion
-}
-
-func agentIDsCount(ids []string) int {
-	return len(ids)
 }
 
 // handleInitializeSession validates and confirms session start.
@@ -999,8 +992,11 @@ func (s *Server) Stop() {
 	s.logger.Info("Stopping server")
 
 	// Cancel queue processing
-	if s.queueCancel != nil {
-		s.queueCancel()
+	s.queueMutex.Lock()
+	queueCancel := s.queueCancel
+	s.queueMutex.Unlock()
+	if queueCancel != nil {
+		queueCancel()
 	}
 
 	// Stop periodic and startup repository syncs

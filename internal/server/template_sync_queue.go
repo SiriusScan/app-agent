@@ -41,6 +41,7 @@ type TemplateSyncQueueProcessor struct {
 	logger        *zap.Logger
 	ctx           context.Context
 	cancelFunc    context.CancelFunc
+	done          chan struct{}
 }
 
 // NewTemplateSyncQueueProcessor creates a new sync queue processor
@@ -61,8 +62,11 @@ func NewTemplateSyncQueueProcessor(
 func (tsp *TemplateSyncQueueProcessor) StartListening() error {
 	tsp.logger.Info("Starting template sync queue processor")
 
-	// Use the queue package's Listen function
+	// Use the queue package's ListenWithRetry function for automatic reconnection.
+	done := make(chan struct{})
+	tsp.done = done
 	go func() {
+		defer close(done)
 		processor := func(msg string) {
 			tsp.logger.Info("Received sync job message", zap.String("message", msg))
 
@@ -110,7 +114,7 @@ func (tsp *TemplateSyncQueueProcessor) StartListening() error {
 				zap.String("action", syncMsg.Action))
 		}
 
-		queue.Listen(syncJobQueueName, processor)
+		queue.ListenWithRetry(tsp.ctx, syncJobQueueName, processor)
 		tsp.logger.Info("Template sync queue processor stopped")
 	}()
 

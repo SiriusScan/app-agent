@@ -53,6 +53,7 @@ type EngineCommandQueueProcessor struct {
 	logger        *zap.Logger
 	ctx           context.Context
 	cancelFunc    context.CancelFunc
+	done          chan struct{}
 }
 
 // NewEngineCommandQueueProcessor wires the consumer to the repository
@@ -76,7 +77,10 @@ func NewEngineCommandQueueProcessor(
 func (ecp *EngineCommandQueueProcessor) StartListening() error {
 	ecp.logger.Info("Starting engine.commands queue processor (defense-in-depth)")
 
+	done := make(chan struct{})
+	ecp.done = done
 	go func() {
+		defer close(done)
 		processor := func(msg string) {
 			ecp.logger.Debug("Received engine.commands message", zap.String("message", msg))
 
@@ -104,16 +108,15 @@ func (ecp *EngineCommandQueueProcessor) StartListening() error {
 			}
 		}
 
-		queue.Listen(engineCommandsQueueName, processor)
+		queue.ListenWithRetry(ecp.ctx, engineCommandsQueueName, processor)
 		ecp.logger.Info("engine.commands queue processor stopped")
 	}()
 
 	return nil
 }
 
-// Stop cancels the consumer's context. The underlying queue.Listen does
-// not currently honour cancellation (matches TemplateSyncQueueProcessor),
-// but we keep the same lifecycle shape so future plumbing is symmetric.
+// Stop cancels the consumer's context so the underlying queue.ListenWithRetry
+// loop exits cleanly.
 func (ecp *EngineCommandQueueProcessor) Stop() {
 	if ecp.cancelFunc != nil {
 		ecp.cancelFunc()

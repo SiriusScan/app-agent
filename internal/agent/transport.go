@@ -6,7 +6,6 @@ import (
 	"sync"
 
 	"github.com/SiriusScan/app-agent/internal/config"
-	"github.com/SiriusScan/app-agent/internal/debugtrace"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
@@ -53,12 +52,6 @@ func (t *grpcTransport) OpenStream(ctx context.Context, values map[string]string
 
 	stream, err := t.client.ConnectStream(streamCtx)
 	if err != nil {
-		// #region agent log
-		debugtrace.Log("pre-fix", "H1,H3,H4", "internal/agent/transport.go:48", "open_stream_failed", map[string]interface{}{
-			"agentIdMeta": values["agent_id"],
-			"error":       err.Error(),
-		})
-		// #endregion
 		if t.conn != nil {
 			_ = t.conn.Close()
 		}
@@ -66,12 +59,6 @@ func (t *grpcTransport) OpenStream(ctx context.Context, values map[string]string
 	}
 
 	t.stream = stream
-	// #region agent log
-	debugtrace.Log("pre-fix", "H1,H3,H4", "internal/agent/transport.go:59", "open_stream_succeeded", map[string]interface{}{
-		"agentIdMeta":          values["agent_id"],
-		"scriptingEnabledMeta": values["scripting_enabled"],
-	})
-	// #endregion
 	return stream, nil
 }
 
