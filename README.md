@@ -198,6 +198,8 @@ and the parser's detection defaults. Template paths are relative to
 | `ENABLE_SCRIPTING`   | Enable script execution                                                        | `true`                        |
 | `AGENT_AUTH_TOKEN`   | Persisted auth token value                                                     | empty                         |
 | `AGENT_TOKEN_FILE`   | Token file location                                                            | `/data/.sirius-agent-token`*  |
+| `AGENT_TEMPLATE_SYNC_INTERVAL` | Server periodic template repository sync interval (Go duration; `0` disables) | `1h`                          |
+| `AGENT_TEMPLATE_AUTO_SYNC` | Server toggle for periodic template repository sync (`false` disables for air-gapped installs; startup sync is unchanged) | `true`                        |
 | `LOG_LEVEL`          | Logging verbosity                                                              | `info`                        |
 
 \* Falls back to `~/.sirius-agent-token` when `/data` is unavailable.

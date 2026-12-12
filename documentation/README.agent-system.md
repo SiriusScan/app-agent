@@ -765,11 +765,13 @@ Expected at `https://github.com/{org}/{repo}/main/repository-manifest.json`:
 
 #### Server Configuration
 
-| Variable         | Description                | Default          |
-| ---------------- | -------------------------- | ---------------- |
-| `SERVER_ADDRESS` | Listen address             | `:50051`         |
-| `SIRIUS_VALKEY`  | Valkey connection string   | `localhost:6379` |
-| `METRICS_ADDR`   | Prometheus metrics address | `:2112`          |
+| Variable                       | Description                                                                        | Default          |
+| ------------------------------ | ---------------------------------------------------------------------------------- | ---------------- |
+| `SERVER_ADDRESS`               | Listen address                                                                     | `:50051`         |
+| `SIRIUS_VALKEY`                | Valkey connection string                                                           | `localhost:6379` |
+| `METRICS_ADDR`                 | Prometheus metrics address                                                         | `:2112`          |
+| `AGENT_TEMPLATE_SYNC_INTERVAL` | Periodic template repository sync interval (Go duration; `0` disables)             | `1h`             |
+| `AGENT_TEMPLATE_AUTO_SYNC`     | Toggle periodic template repository sync (`false` disables for air-gapped hosts)   | `true`           |
 
 #### Logging
 

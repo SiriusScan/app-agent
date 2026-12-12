@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"sync"
@@ -16,6 +17,8 @@ type commandReplyStream struct {
 	pb.HelloService_ConnectStreamServer
 	send func(*pb.ServerMessage) error
 }
+
+func (s commandReplyStream) Context() context.Context { return context.Background() }
 
 func (s commandReplyStream) Send(message *pb.ServerMessage) error { return s.send(message) }
 
@@ -41,8 +44,12 @@ func (c *commandReplyCapture) snapshot() []capturedCommandReply {
 }
 func commandReplyTestServer(streams map[string]pb.HelloService_ConnectStreamServer) (*Server, *commandReplyCapture) {
 	capture := &commandReplyCapture{}
+	agents := make(map[string]*agentConn, len(streams))
+	for id, stream := range streams {
+		agents[id] = newAgentConn(stream)
+	}
 	return &Server{
-		logger: zap.NewNop(), agents: streams, pendingCommands: map[string]string{},
+		logger: zap.NewNop(), agents: agents, pendingCommands: map[string]string{},
 		commandReplyPublisher: capture.publish,
 	}, capture
 }

@@ -95,7 +95,7 @@ func (s *agentAuthStream) Send(msg *pb.ServerMessage) error {
 	return nil
 }
 func authTestServer(kv goapistore.KVStore) *Server {
-	return &Server{logger: zap.NewNop(), kvStore: kv, agents: map[string]pb.HelloService_ConnectStreamServer{}, agentTokenGenerator: func() (string, error) { return "fake-new-token", nil }}
+	return &Server{logger: zap.NewNop(), kvStore: kv, agents: map[string]*agentConn{}, agentTokenGenerator: func() (string, error) { return "fake-new-token", nil }}
 }
 func authTestStream(token string) *agentAuthStream {
 	return &agentAuthStream{ctx: context.Background(), initial: &pb.AgentMessage{AgentId: "fixture", AuthToken: token}}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -88,6 +89,15 @@ type Agent struct {
 	// Add other necessary fields like connection details
 }
 
+type agentConn struct {
+	stream   pb.HelloService_ConnectStreamServer
+	sendSlot chan struct{}
+}
+
+func newAgentConn(stream pb.HelloService_ConnectStreamServer) *agentConn {
+	return &agentConn{stream: stream, sendSlot: make(chan struct{}, 1)}
+}
+
 // Server implements the HelloService gRPC server
 type Server struct {
 	pb.UnimplementedHelloServiceServer
@@ -97,8 +107,10 @@ type Server struct {
 	logFile *os.File
 
 	// Track connected agents and their streams
-	agentsMutex sync.RWMutex
-	agents      map[string]pb.HelloService_ConnectStreamServer // Store the gRPC stream
+	agentsMutex        sync.RWMutex
+	agents             map[string]*agentConn
+	grpcDrainTimeout   time.Duration
+	agentNotifyTimeout time.Duration // Optional per-agent notification send deadline (default 10s)
 
 	// Track command status
 	commandsMutex sync.RWMutex
@@ -123,6 +135,9 @@ type Server struct {
 	syncQueueProcessor    *TemplateSyncQueueProcessor
 	engineCommandConsumer *EngineCommandQueueProcessor
 	valkeyClient          valkey.Client
+	syncCtx               context.Context
+	syncCancel            context.CancelFunc
+	periodicSyncDone      <-chan struct{}
 
 	// KVStore for agent token authentication
 	kvStore goapistore.KVStore
@@ -170,17 +185,21 @@ func NewServer(cfg *config.ServerConfig, logger *zap.Logger) (*Server, error) {
 			zap.Error(err))
 	}
 
+	syncCtx, syncCancel := context.WithCancel(context.Background())
+
 	// Create server instance first
 	server := &Server{
 		logger:          logger,
 		config:          cfg,
 		logFile:         logFile,
-		agents:          make(map[string]pb.HelloService_ConnectStreamServer),
+		agents:          make(map[string]*agentConn),
 		commands:        make(map[string]*CommandStatus),
 		responseStore:   responseStore,
 		valkeyClient:    valkeyClient,
 		pendingCommands: make(map[string]string),
 		kvStore:         kvStore,
+		syncCtx:         syncCtx,
+		syncCancel:      syncCancel,
 	}
 
 	// Initialize template manager with server reference
@@ -238,9 +257,10 @@ func NewServer(cfg *config.ServerConfig, logger *zap.Logger) (*Server, error) {
 			logger.Info("engine.commands consumer started")
 		}
 
-		// Perform initial sync of all repositories
+		// Perform initial sync of all repositories (startup behavior unchanged;
+		// tied to server lifecycle context so Stop cancels in-flight git work).
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			ctx, cancel := context.WithTimeout(server.syncCtx, 10*time.Minute)
 			defer cancel()
 
 			logger.Info("Performing initial repository sync")
@@ -250,6 +270,9 @@ func NewServer(cfg *config.ServerConfig, logger *zap.Logger) (*Server, error) {
 				logger.Info("Initial repository sync completed successfully")
 			}
 		}()
+
+		// Start periodic repository sync if enabled by configuration.
+		server.startPeriodicRepositorySync()
 	} else {
 		logger.Warn("ValKey client not available, repository management disabled")
 	}
@@ -301,26 +324,7 @@ func (s *Server) ConnectStream(stream pb.HelloService_ConnectStreamServer) error
 		return fmt.Errorf("agent token authentication failed: %w", err)
 	}
 
-	// Register the agent
-	s.agentsMutex.Lock()
-	s.agents[agentID] = stream
-	s.agentsMutex.Unlock()
-	s.syncConnectedAgentsToValKey()
-
-	// Cleanup when the function exits - only remove if THIS stream is still registered
-	defer func() {
-		s.agentsMutex.Lock()
-		if s.agents[agentID] == stream {
-			delete(s.agents, agentID)
-			s.logger.Info("Agent disconnected from stream", zap.String("agent_id", agentID))
-		} else {
-			s.logger.Info("Agent stream replaced by newer connection, skipping cleanup",
-				zap.String("agent_id", agentID))
-		}
-		s.agentsMutex.Unlock()
-		s.syncConnectedAgentsToValKey()
-	}()
-
+	conn := newAgentConn(stream)
 	// Send welcome message - trigger initial status update/scan.
 	// If a token was issued, include it so the agent can persist it.
 	welcomeMsg := &pb.ServerMessage{
@@ -334,11 +338,31 @@ func (s *Server) ConnectStream(stream pb.HelloService_ConnectStreamServer) error
 		AuthToken: issuedToken, // Non-empty only when a new token was generated.
 	}
 
-	if err := stream.Send(welcomeMsg); err != nil {
+	if err := s.sendOnStream(stream.Context(), conn, welcomeMsg); err != nil {
 		s.logger.Error("Failed to send initial status command", zap.String("agent_id", agentID), zap.Error(err))
 		return fmt.Errorf("failed to send initial status command: %w", err)
 	}
 	s.logger.Info("Sent initial status command to agent", zap.String("agent_id", agentID))
+
+	// Register the agent
+	s.agentsMutex.Lock()
+	s.agents[agentID] = conn
+	s.agentsMutex.Unlock()
+	s.syncConnectedAgentsToValKey()
+
+	// Cleanup when the function exits - only remove if THIS stream is still registered
+	defer func() {
+		s.agentsMutex.Lock()
+		if s.agents[agentID] == conn {
+			delete(s.agents, agentID)
+			s.logger.Info("Agent disconnected from stream", zap.String("agent_id", agentID))
+		} else {
+			s.logger.Info("Agent stream replaced by newer connection, skipping cleanup",
+				zap.String("agent_id", agentID))
+		}
+		s.agentsMutex.Unlock()
+		s.syncConnectedAgentsToValKey()
+	}()
 
 	// Process incoming messages
 	for {
@@ -356,10 +380,10 @@ func (s *Server) ConnectStream(stream pb.HelloService_ConnectStreamServer) error
 			s.handleHeartbeat(agentID, msg.GetHeartbeat())
 
 		case pb.MessageType_RESULT:
-			s.handleCommandResult(agentID, msg.GetResult())
+			s.handleCommandResult(agentID, msg.GetResult(), conn)
 
 		case pb.MessageType_TEMPLATE_SYNC_REQUEST:
-			s.handleTemplateSyncRequest(agentID, msg.GetSyncRequest(), stream)
+			s.handleTemplateSyncRequest(agentID, msg.GetSyncRequest(), conn)
 
 		default:
 			s.logger.Warn("Received unknown message type",
@@ -387,7 +411,7 @@ func (s *Server) handleHeartbeat(agentID string, heartbeat *pb.HeartbeatMessage)
 }
 
 // handleCommandResult processes command result messages from agents
-func (s *Server) handleCommandResult(agentID string, result *pb.CommandResult) {
+func (s *Server) handleCommandResult(agentID string, result *pb.CommandResult, conn *agentConn) {
 	if result == nil {
 		s.logger.Warn("Received empty command result", zap.String("agent_id", agentID))
 		return
@@ -410,7 +434,7 @@ func (s *Server) handleCommandResult(agentID string, result *pb.CommandResult) {
 				zap.Int32("exit_code", result.ExitCode))
 			// Optionally process/log the result.Output here if needed
 			// Don't store in ResponseStore as there's no queue command ID
-			s.sendCommandAcknowledgment(agentID, result)
+			s.sendCommandAcknowledgment(agentID, result, conn)
 			return // Handled, exit function
 		}
 
@@ -421,7 +445,7 @@ func (s *Server) handleCommandResult(agentID string, result *pb.CommandResult) {
 			zap.String("command", result.Command))
 		// Optionally, could attempt the old s.commands lookup here as a fallback if needed
 		// Send acknowledgment even if not found, agent did its job
-		s.sendCommandAcknowledgment(agentID, result)
+		s.sendCommandAcknowledgment(agentID, result, conn)
 		return // Cannot proceed with storage
 	}
 
@@ -512,21 +536,11 @@ func (s *Server) handleCommandResult(agentID string, result *pb.CommandResult) {
 	}
 
 	// Send acknowledgment back to the agent
-	s.sendCommandAcknowledgment(agentID, result)
+	s.sendCommandAcknowledgment(agentID, result, conn)
 }
 
 // sendCommandAcknowledgment sends an acknowledgment message back to the agent
-func (s *Server) sendCommandAcknowledgment(agentID string, result *pb.CommandResult) {
-	s.agentsMutex.RLock()
-	stream, ok := s.agents[agentID]
-	s.agentsMutex.RUnlock()
-
-	if !ok {
-		s.logger.Error("Cannot send acknowledgment - agent not connected",
-			zap.String("agent_id", agentID))
-		return
-	}
-
+func (s *Server) sendCommandAcknowledgment(agentID string, result *pb.CommandResult, conn *agentConn) {
 	ackMsg := &pb.ServerMessage{
 		Id:   fmt.Sprintf("ack-%d", time.Now().Unix()),
 		Type: pb.MessageType_ACKNOWLEDGMENT,
@@ -538,7 +552,7 @@ func (s *Server) sendCommandAcknowledgment(agentID string, result *pb.CommandRes
 		},
 	}
 
-	if err := stream.Send(ackMsg); err != nil {
+	if err := s.sendOnStream(conn.stream.Context(), conn, ackMsg); err != nil {
 		s.logger.Error("Failed to send command acknowledgment",
 			zap.String("agent_id", agentID),
 			zap.Error(err))
@@ -546,7 +560,7 @@ func (s *Server) sendCommandAcknowledgment(agentID string, result *pb.CommandRes
 }
 
 // handleTemplateSyncRequest processes template sync requests from agents
-func (s *Server) handleTemplateSyncRequest(agentID string, syncReq *pb.TemplateSyncRequest, stream pb.HelloService_ConnectStreamServer) {
+func (s *Server) handleTemplateSyncRequest(agentID string, syncReq *pb.TemplateSyncRequest, conn *agentConn) {
 	if syncReq == nil {
 		s.logger.Warn("Received nil template sync request", zap.String("agent_id", agentID))
 		return
@@ -556,7 +570,7 @@ func (s *Server) handleTemplateSyncRequest(agentID string, syncReq *pb.TemplateS
 		zap.String("agent_id", agentID),
 		zap.Int64("last_sync", syncReq.LastSync))
 
-	ctx := context.Background()
+	ctx := conn.stream.Context()
 
 	// Get templates for sync from template manager
 	manifest, templates, err := s.templateManager.GetTemplatesForSync(ctx, syncReq.LastSync)
@@ -584,7 +598,7 @@ func (s *Server) handleTemplateSyncRequest(agentID string, syncReq *pb.TemplateS
 				},
 			},
 		}
-		if sendErr := stream.Send(errorManifest); sendErr != nil {
+		if sendErr := s.sendOnStream(ctx, conn, errorManifest); sendErr != nil {
 			s.logger.Error("Failed to send error manifest to agent",
 				zap.String("agent_id", agentID),
 				zap.Error(sendErr))
@@ -607,7 +621,7 @@ func (s *Server) handleTemplateSyncRequest(agentID string, syncReq *pb.TemplateS
 		},
 	}
 
-	if err := stream.Send(manifestMsg); err != nil {
+	if err := s.sendOnStream(ctx, conn, manifestMsg); err != nil {
 		s.logger.Error("Failed to send template manifest",
 			zap.String("agent_id", agentID),
 			zap.Error(err))
@@ -630,7 +644,7 @@ func (s *Server) handleTemplateSyncRequest(agentID string, syncReq *pb.TemplateS
 			},
 		}
 
-		if err := stream.Send(templateMsg); err != nil {
+		if err := s.sendOnStream(ctx, conn, templateMsg); err != nil {
 			s.logger.Error("Failed to send template",
 				zap.String("agent_id", agentID),
 				zap.String("template_id", template.TemplateId),
@@ -719,7 +733,7 @@ func (s *Server) handleExecuteCommand(cmd CommandMessage) {
 	targetAgentID := cmd.Target.ID
 
 	s.agentsMutex.RLock()
-	stream, exists := s.agents[targetAgentID]
+	conn, exists := s.agents[targetAgentID]
 	s.agentsMutex.RUnlock()
 
 	if !exists {
@@ -749,15 +763,23 @@ func (s *Server) handleExecuteCommand(cmd CommandMessage) {
 	}
 
 	s.logger.Info("Forwarding command to agent stream", zap.String("agentId", targetAgentID), zap.String("commandId", commandID), zap.String("command", cmd.Command))
-	if err := stream.Send(commandToSend); err != nil {
+	sendCtx, cancel := context.WithTimeout(context.Background(), s.effectiveNotifyTimeout())
+	defer cancel()
+	if err := s.sendOnStream(sendCtx, conn, commandToSend); err != nil {
 		s.logger.Error("Failed to send command to agent stream", zap.String("agentId", targetAgentID), zap.Error(err))
 		// Remove from pending map if send fails
 		s.pendingCommandsMutex.Lock()
-		delete(s.pendingCommands, pendingKey)
+		if s.pendingCommands[pendingKey] == commandID {
+			delete(s.pendingCommands, pendingKey)
+		}
 		s.pendingCommandsMutex.Unlock()
-		s.agentsMutex.Lock()
-		delete(s.agents, targetAgentID)
-		s.agentsMutex.Unlock()
+		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			s.agentsMutex.Lock()
+			if s.agents[targetAgentID] == conn {
+				delete(s.agents, targetAgentID)
+			}
+			s.agentsMutex.Unlock()
+		}
 		s.replyToCommand(cmd, CommandResponse{Success: false, Error: "Failed to forward command to agent"})
 		return
 	}
@@ -981,14 +1003,42 @@ func (s *Server) Stop() {
 		s.queueCancel()
 	}
 
+	// Stop periodic and startup repository syncs
+	if s.syncCancel != nil {
+		s.syncCancel()
+	}
+	if s.periodicSyncDone != nil {
+		<-s.periodicSyncDone
+	}
+
 	// Stop sync queue processor
 	if s.syncQueueProcessor != nil {
 		s.syncQueueProcessor.Stop()
 	}
 
+	// Stop legacy engine.commands consumer
+	if s.engineCommandConsumer != nil {
+		s.engineCommandConsumer.Stop()
+	}
+
 	// Stop the gRPC server
 	if s.server != nil {
-		s.server.GracefulStop()
+		timeout := s.grpcDrainTimeout
+		if timeout <= 0 {
+			timeout = 5 * time.Second
+		}
+		drained := make(chan struct{})
+		go func() {
+			s.server.GracefulStop()
+			close(drained)
+		}()
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-drained:
+		case <-timer.C:
+			s.server.Stop()
+		}
 	}
 
 	// Close the log file
@@ -1029,10 +1079,85 @@ func (s *Server) syncConnectedAgentsToValKey() {
 	}
 }
 
+const defaultAgentNotifyTimeout = 10 * time.Second
+
+func (s *Server) effectiveNotifyTimeout() time.Duration {
+	if s.agentNotifyTimeout > 0 {
+		return s.agentNotifyTimeout
+	}
+	return defaultAgentNotifyTimeout
+}
+
+// sendOnStream acquires the stream's send slot before starting a send. A
+// cancelled caller leaves an in-flight Send holding the slot until it returns.
+func (s *Server) sendOnStream(ctx context.Context, conn *agentConn, msg *pb.ServerMessage) error {
+	streamCtx := conn.stream.Context()
+	var serverDone <-chan struct{}
+	if s.syncCtx != nil {
+		serverDone = s.syncCtx.Done()
+	}
+
+	select {
+	case conn.sendSlot <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-streamCtx.Done():
+		return streamCtx.Err()
+	case <-serverDone:
+		return s.syncCtx.Err()
+	}
+
+	sendResult := make(chan error, 1)
+	go func() {
+		defer func() { <-conn.sendSlot }()
+		// Cancellation may race with slot acquisition or goroutine startup.
+		select {
+		case <-ctx.Done():
+			sendResult <- ctx.Err()
+		case <-streamCtx.Done():
+			sendResult <- streamCtx.Err()
+		case <-serverDone:
+			sendResult <- s.syncCtx.Err()
+		default:
+			sendResult <- conn.stream.Send(msg)
+		}
+	}()
+
+	select {
+	case err := <-sendResult:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-streamCtx.Done():
+		return streamCtx.Err()
+	case <-serverDone:
+		return s.syncCtx.Err()
+	}
+}
+
 // SendCommandToAgent sends a command to a specific agent
 func (s *Server) SendCommandToAgent(agentID, command string) error {
+	return s.SendCommandToAgentContext(context.Background(), agentID, command)
+}
+
+// SendCommandToAgentContext sends a command to a specific agent with per-stream
+// send serialization, a bounded deadline, and cancellation on ctx or server
+// shutdown so a stalled agent cannot block repository locks or Server.Stop.
+func (s *Server) SendCommandToAgentContext(ctx context.Context, agentID, command string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.syncCtx != nil {
+		if err := s.syncCtx.Err(); err != nil {
+			return err
+		}
+	}
+
 	s.agentsMutex.RLock()
-	stream, ok := s.agents[agentID]
+	conn, ok := s.agents[agentID]
 	s.agentsMutex.RUnlock()
 
 	if !ok {
@@ -1041,7 +1166,7 @@ func (s *Server) SendCommandToAgent(agentID, command string) error {
 	}
 
 	// Generate command ID
-	cmdID := fmt.Sprintf("cmd-%d", time.Now().Unix())
+	cmdID := fmt.Sprintf("cmd-%d", time.Now().UnixNano())
 
 	// Create command status
 	cmdStatus := &CommandStatus{
@@ -1054,6 +1179,9 @@ func (s *Server) SendCommandToAgent(agentID, command string) error {
 
 	// Store command status
 	s.commandsMutex.Lock()
+	if s.commands == nil {
+		s.commands = make(map[string]*CommandStatus)
+	}
 	s.commands[cmdID] = cmdStatus
 	s.commandsMutex.Unlock()
 
@@ -1068,26 +1196,29 @@ func (s *Server) SendCommandToAgent(agentID, command string) error {
 		},
 	}
 
-	// Send the command
+	// Send the command with a bounded deadline observing ctx and server shutdown.
 	s.logger.Info("Sending command to agent",
 		zap.String("command_id", cmdID),
 		zap.String("agent_id", agentID),
 		zap.String("command", command))
 
-	if err := stream.Send(cmdMsg); err != nil {
-		s.logger.Error("Failed to send command",
+	sendCtx, cancel := context.WithTimeout(ctx, s.effectiveNotifyTimeout())
+	defer cancel()
+
+	if sendErr := s.sendOnStream(sendCtx, conn, cmdMsg); sendErr != nil {
+		s.logger.Warn("Failed to send command to agent",
 			zap.String("command_id", cmdID),
 			zap.String("agent_id", agentID),
 			zap.String("command", command),
-			zap.Error(err))
+			zap.Error(sendErr))
 
 		// Update command status
 		s.commandsMutex.Lock()
 		cmdStatus.Status = "failed"
-		cmdStatus.Error = err
+		cmdStatus.Error = sendErr
 		s.commandsMutex.Unlock()
 
-		return fmt.Errorf("failed to send command: %w", err)
+		return fmt.Errorf("failed to send command: %w", sendErr)
 	}
 
 	// Update command status
@@ -1524,39 +1655,27 @@ func base64Encode(data []byte) string {
 	return base64.StdEncoding.EncodeToString(data)
 }
 
-// startTemplateSync is deprecated - now using repository-based sync via RabbitMQ
-// The new system uses RepositoryManager which syncs multiple repositories based on
-// messages received from the agent.template.sync.jobs queue.
-// This provides better control and allows scheduled syncs managed by the UI.
-/*
-func (s *Server) startTemplateSync() {
-	s.logger.Info("Starting periodic template sync")
-
-	ticker := time.NewTicker(s.templateManager.config.SyncInterval)
-	defer ticker.Stop()
-
-	// Perform initial sync
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	if err := s.templateManager.SyncFromGitHub(ctx); err != nil {
-		s.logger.Error("Initial template sync failed", zap.Error(err))
-	} else {
-		s.logger.Info("Initial template sync completed successfully")
+// startPeriodicRepositorySync starts the periodic repository sync loop when
+// enabled by AGENT_TEMPLATE_AUTO_SYNC and AGENT_TEMPLATE_SYNC_INTERVAL.
+func (s *Server) startPeriodicRepositorySync() bool {
+	if s.repositoryManager == nil {
+		return false
+	}
+	if s.syncCtx == nil {
+		s.syncCtx, s.syncCancel = context.WithCancel(context.Background())
 	}
 
-	// Periodic sync
-	for {
-		select {
-		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-			if err := s.templateManager.SyncFromGitHub(ctx); err != nil {
-				s.logger.Error("Periodic template sync failed", zap.Error(err))
-			} else {
-				s.logger.Info("Periodic template sync completed successfully")
-			}
-			cancel()
-		}
+	interval, enabled, warn := s.config.TemplateSyncSchedule()
+	if warn != "" {
+		s.logger.Warn(warn)
 	}
+	if !enabled || interval <= 0 {
+		s.logger.Info("Periodic template repository sync disabled",
+			zap.Bool("auto_sync", enabled),
+			zap.Duration("interval", interval))
+		return false
+	}
+
+	s.periodicSyncDone = s.repositoryManager.StartPeriodicSync(s.syncCtx, interval)
+	return true
 }
-*/
