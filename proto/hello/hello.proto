@@ -48,6 +48,8 @@ enum MessageType {
   ACKNOWLEDGMENT = 4;
   TEMPLATE_UPDATE = 5;
   TEMPLATE_SYNC_REQUEST = 6;
+  // Agents that predate CANCEL_SCAN log it as an unknown type and carry on.
+  CANCEL_SCAN = 7;
 }
 
 // AgentMessage is sent from the agent to the server
@@ -78,6 +80,14 @@ message ServerMessage {
   // Authentication token issued by the server on first connection.
   // The agent must persist and return this token on subsequent connections.
   string auth_token = 6;
+  CancelScan cancel_scan = 7;
+}
+
+// CancelScan asks the agent to stop work on one coordinated scan. The server has
+// already recorded the outcome, so the agent sends no result for it.
+message CancelScan {
+  string scan_id = 1;
+  string reason = 2;
 }
 
 // HeartbeatMessage contains agent status information
@@ -85,6 +95,12 @@ message HeartbeatMessage {
   int64 timestamp = 1;
   double cpu_usage = 2;
   double memory_usage = 3;
+  // Random per agent process. Lets the server tell a reconnecting agent from a
+  // restarted one. Empty from agents that predate automatic reconnection.
+  string instance_id = 4;
+  // Coordinated scans this process is running, has queued, or has finished
+  // without the server confirming the result.
+  repeated string active_scan_ids = 5;
 }
 
 // CommandResult contains the result of a command execution
@@ -94,6 +110,8 @@ message CommandResult {
   string error = 3;
   int32 exit_code = 4;
   int64 execution_time = 5;
+  // ServerMessage.id of the command this answers. Empty from older agents.
+  string command_id = 6;
 }
 
 // Acknowledgment is sent to confirm receipt of a command result
