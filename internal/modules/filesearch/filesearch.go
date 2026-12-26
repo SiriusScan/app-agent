@@ -115,6 +115,7 @@ func (m *FileSearchModule) Execute(ctx context.Context, config modules.StepConfi
 		matchList    []fileMatch
 		filesScanned int
 		truncated    bool
+		incomplete   bool
 	)
 
 	walkErr := filepath.WalkDir(absRoot, func(path string, d os.DirEntry, err error) error {
@@ -125,6 +126,7 @@ func (m *FileSearchModule) Execute(ctx context.Context, config modules.StepConfi
 		}
 
 		if err != nil {
+			incomplete = true
 			return nil // skip inaccessible entries, keep walking
 		}
 
@@ -160,7 +162,8 @@ func (m *FileSearchModule) Execute(ctx context.Context, config modules.StepConfi
 		filesScanned++
 
 		if contentRegex != "" {
-			fm, ok := m.matchContent(ctx, path, contentRegex)
+			fm, ok, read := m.matchContent(ctx, path, contentRegex)
+			incomplete = incomplete || !read
 			if !ok {
 				return nil
 			}
@@ -221,17 +224,19 @@ func (m *FileSearchModule) Execute(ctx context.Context, config modules.StepConfi
 	}
 
 	return &modules.Result{
-		Matched:  matched,
-		Evidence: evidence,
+		Matched:    matched,
+		Incomplete: incomplete || walkErr != nil,
+		Evidence:   evidence,
 	}, nil
 }
 
 // matchContent reads a file and applies the content regex line-by-line.
-// Returns the first match and true, or an empty struct and false.
-func (m *FileSearchModule) matchContent(ctx context.Context, path, regex string) (fileMatch, bool) {
+// Returns the first match and true, or an empty struct and false. The last value
+// is false if the file was not searched completely.
+func (m *FileSearchModule) matchContent(ctx context.Context, path, regex string) (match fileMatch, found, read bool) {
 	content, err := files.ReadFileWithLimit(path, DefaultMaxFileSize)
 	if err != nil {
-		return fileMatch{}, false
+		return fileMatch{}, false, false
 	}
 
 	matchCtx, cancel := context.WithTimeout(ctx, DefaultMatchTimeout)
@@ -241,13 +246,13 @@ func (m *FileSearchModule) matchContent(ctx context.Context, path, regex string)
 		Timeout: DefaultMatchTimeout,
 	})
 	if err != nil {
-		return fileMatch{}, false
+		return fileMatch{}, false, false
 	}
 
 	// Check for context cancellation after pattern work.
 	select {
 	case <-matchCtx.Done():
-		return fileMatch{}, false
+		return fileMatch{}, false, false
 	default:
 	}
 
@@ -256,10 +261,10 @@ func (m *FileSearchModule) matchContent(ctx context.Context, path, regex string)
 			Path:        path,
 			MatchedText: results[0].MatchedText,
 			LineNumber:  results[0].Line,
-		}, true
+		}, true, true
 	}
 
-	return fileMatch{}, false
+	return fileMatch{}, false, true
 }
 
 func init() {

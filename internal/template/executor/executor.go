@@ -78,15 +78,12 @@ func (e *Executor) ExecuteTemplate(ctx context.Context, template *types.Template
 	// Calculate risk score using priority system
 	riskScore, _ := risk.CalculateRiskScore(template.Info)
 
-	// Determine vulnerability ID (VID for Sirius)
-	// Priority: VulnerabilityID field → first CVE → first CWE → Template ID
-	vulnerabilityID := template.ID
-	if template.Info.VulnerabilityID != "" {
-		vulnerabilityID = template.Info.VulnerabilityID
-	} else if len(template.Info.CVE) > 0 {
-		vulnerabilityID = template.Info.CVE[0]
-	} else if len(template.Info.CWE) > 0 {
-		vulnerabilityID = template.Info.CWE[0]
+	vulnerabilityID := template.FindingID()
+
+	// Clean needs every applicable step to be clean, whatever the logic
+	clean := !matched && len(stepResults) > 0
+	for _, step := range stepResults {
+		clean = clean && step.Clean
 	}
 
 	// Build final result
@@ -104,6 +101,8 @@ func (e *Executor) ExecuteTemplate(ctx context.Context, template *types.Template
 		Tags:            template.Info.Tags,
 		Remediation:     template.Info.Remediation,
 		Matched:         matched,
+		Clean:           clean,
+		Revision:        revision(vulnerabilityID, template.Detection),
 		Confidence:      confidence,
 		Steps:           stepResults,
 		Errors:          executionErrors,
@@ -138,11 +137,11 @@ func (e *Executor) filterStepsByPlatform(steps []types.DetectionStep, currentPla
 }
 
 // executeStep executes a single detection step
-func (e *Executor) executeStep(ctx context.Context, step types.DetectionStep, index int) types.StepResult {
+func (e *Executor) executeStep(ctx context.Context, step types.DetectionStep, index int) (stepResult types.StepResult) {
 	startTime := time.Now()
 
 	// Create step result
-	stepResult := types.StepResult{
+	stepResult = types.StepResult{
 		Step:     index,
 		Type:     step.Type,
 		Matched:  false,
@@ -175,6 +174,8 @@ func (e *Executor) executeStep(ctx context.Context, step types.DetectionStep, in
 	// Execute module
 	moduleResult, err := module.Execute(stepCtx, step.Config)
 	stepResult.Duration = time.Since(startTime)
+	// Not an Error: evaluateLogic skips those, which would change what matches.
+	stepResult.Incomplete = stepCtx.Err() != nil || moduleResult == nil || moduleResult.Incomplete
 
 	if err != nil {
 		stepResult.Error = fmt.Sprintf("module execution error: %v", err)
@@ -188,6 +189,7 @@ func (e *Executor) executeStep(ctx context.Context, step types.DetectionStep, in
 		if moduleResult.Error != "" {
 			stepResult.Error = moduleResult.Error
 		}
+		stepResult.Clean = moduleResult.Clean && !stepResult.Matched && stepResult.Error == "" && !stepResult.Incomplete
 	}
 
 	return stepResult

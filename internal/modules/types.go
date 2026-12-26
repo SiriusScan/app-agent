@@ -111,6 +111,15 @@ type Result struct {
 	// Matched indicates whether the detection logic matched
 	Matched bool `json:"matched"`
 
+	// Clean means the module read everything it had to and saw the safe state
+	// stated explicitly. Not matching is not enough.
+	Clean bool `json:"clean,omitempty"`
+
+	// Incomplete means the module could not look at everything it had to, for
+	// example because it was stopped. It never changes what matched, but a scan
+	// with such a step cannot say that anything is clean.
+	Incomplete bool `json:"incomplete,omitempty"`
+
 	// Evidence contains module-specific evidence data
 	Evidence map[string]interface{} `json:"evidence,omitempty"`
 

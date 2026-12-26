@@ -4,6 +4,9 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -40,6 +43,15 @@ func (m *FileContentModule) Execute(ctx context.Context, config modules.StepConf
 
 	// Optional: multiline flag (defaults to false)
 	multiline := config.GetBool("multiline")
+
+	// Opening a FIFO would block, so check first. Reading reports a missing file.
+	info, statErr := os.Stat(path)
+	if statErr == nil && !info.Mode().IsRegular() {
+		return &modules.Result{
+			Matched: false,
+			Error:   fmt.Sprintf("not a regular file: %s", path),
+		}, nil
+	}
 
 	// Read the file with size limit
 	content, err := files.ReadFileWithLimit(path, DefaultMaxFileSize)
@@ -130,10 +142,82 @@ func (m *FileContentModule) Execute(ctx context.Context, config modules.StepConf
 		}
 	}
 
+	clean := !matched && statErr == nil && filepath.IsAbs(path) && isClean(config, string(content), multiline)
+	stopped := matchCtx.Err() != nil
 	return &modules.Result{
-		Matched:  matched,
-		Evidence: evidence,
+		Matched:    matched,
+		Clean:      clean && !stopped,
+		Incomplete: stopped,
+		Evidence:   evidence,
 	}, nil
+}
+
+// isClean reports whether clean_regex matches, above the first line that matches
+// clean_before if that is set, and clean_unless matches nowhere in the file.
+// Anything missing or invalid is not clean.
+func isClean(config modules.StepConfig, text string, multiline bool) bool {
+	pattern := config.GetString("clean_regex")
+	if pattern == "" {
+		return false
+	}
+	cleanRegex, err := regexp.Compile(pattern)
+	if err != nil {
+		return false
+	}
+
+	if value, set := config["clean_unless"]; set {
+		pattern, ok := value.(string)
+		if !ok {
+			return false
+		}
+		cleanUnless, err := regexp.Compile(pattern)
+		if err != nil {
+			return false
+		}
+		// Try every line also with multiline, where ^ alone is only the start of the file.
+		if firstMatchingLine(cleanUnless, text, false) >= 0 ||
+			multiline && firstMatchingLine(cleanUnless, text, true) >= 0 {
+			return false
+		}
+	}
+
+	if value, set := config["clean_before"]; set {
+		// A value of another type must not count as "no limit".
+		pattern, ok := value.(string)
+		if !ok {
+			return false
+		}
+		cleanBefore, err := regexp.Compile(pattern)
+		if err != nil {
+			return false
+		}
+		if end := firstMatchingLine(cleanBefore, text, multiline); end >= 0 {
+			text = text[:end]
+		}
+	}
+
+	return firstMatchingLine(cleanRegex, text, multiline) >= 0
+}
+
+// firstMatchingLine returns where the first line that matches starts, or -1.
+// With multiline the pattern sees the whole text, as regex does.
+func firstMatchingLine(re *regexp.Regexp, text string, multiline bool) int {
+	if multiline {
+		match := re.FindStringIndex(text)
+		if text == "" || match == nil {
+			return -1
+		}
+		return strings.LastIndexByte(text[:match[0]], '\n') + 1
+	}
+
+	for start := 0; start < len(text); {
+		line, _, _ := strings.Cut(text[start:], "\n")
+		if re.MatchString(strings.TrimSuffix(line, "\r")) {
+			return start
+		}
+		start += len(line) + 1
+	}
+	return -1
 }
 
 // searchLines searches for a regex pattern in file contents line by line.
@@ -184,9 +268,12 @@ func init() {
 		Author:      "Sirius Scan",
 		SupportedOS: []string{string(types.PlatformLinux), string(types.PlatformDarwin), string(types.PlatformWindows)},
 		ConfigDocs: map[string]string{
-			"path":      "Path to the file to search",
-			"regex":     "Regular expression pattern to match",
-			"multiline": "Optional: Enable multiline matching (default: false)",
+			"path":         "Path to the file to search",
+			"regex":        "Regular expression pattern to match",
+			"multiline":    "Optional: Enable multiline matching (default: false)",
+			"clean_regex":  "Optional: Regular expression that matches the safe setting",
+			"clean_before": "Optional: Look for clean_regex only above the first line that matches this",
+			"clean_unless": "Optional: Never clean if this matches any line of the file",
 		},
 	}
 
@@ -195,4 +282,3 @@ func init() {
 		panic(fmt.Sprintf("failed to register file_content module: %v", err))
 	}
 }
-

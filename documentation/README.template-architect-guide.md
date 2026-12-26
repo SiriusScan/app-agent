@@ -17,6 +17,7 @@ This guide provides a comprehensive reference for creating vulnerability detecti
   - [File Content Pattern Matcher (`file_content`)](#file-content-pattern-matcher-file_content)
   - [Command Version Extractor (`version_cmd`)](#command-version-extractor-version_cmd)
   - [File Search (`file_search`)](#file-search-file_search)
+- [Saying that a host is clean](#saying-that-a-host-is-clean)
 - [Risk Scoring & Severity](#risk-scoring--severity)
 - [Best Practices](#best-practices)
 - [Examples](#examples)
@@ -206,6 +207,9 @@ Searches for regular expression patterns within a file's content. Useful for che
 | `path`      | string | Yes      | Absolute path to the file.                                            |
 | `regex`     | string | Yes      | [Go-compatible regular expression](https://pkg.go.dev/regexp/syntax). |
 | `multiline` | bool   | No       | Set to `true` to enable multiline matching. Default `false`.          |
+| `clean_regex` | string | No     | Matches the safe setting. See [Saying that a host is clean](#saying-that-a-host-is-clean). |
+| `clean_before` | string | No    | Look for `clean_regex` only above the first line that matches this.   |
+| `clean_unless` | string | No    | Never clean if this matches any line of the file.                    |
 
 **Example:**
 
@@ -227,6 +231,7 @@ Executes a system command and extracts version information from stdout/stderr us
 | `command`   | list   | Yes      | Command and arguments as a list of strings. **No shell expansion.** |
 | `regex`     | string | Yes      | Regex with a capture group `()` for the version string.             |
 | `exit_code` | int    | No       | Expected exit code. If matched, checks regex.                       |
+| `clean_regex` | string | No     | Matches the safe answer on stdout. See [Saying that a host is clean](#saying-that-a-host-is-clean). |
 
 **Example:**
 
@@ -302,6 +307,33 @@ Recursively walks a directory tree, matches files by name (glob) and path (regex
 - Scanning from `/` on large filesystems can be slow. Prefer a narrower `root_path` when the target area is known.
 - Use `exclude_dirs` to skip virtual filesystems (`proc`, `sys`, `dev`) and large irrelevant trees.
 - `max_results` prevents unbounded memory use when many matches exist; evidence includes `truncated: true` so you know results were capped.
+
+## Saying that a host is clean
+
+Sirius marks a finding as resolved only when the template that found it runs again and sees the safe state. "`regex` did not match" is not enough: a removed setting can fall back to an insecure default. State the safe result with `clean_regex`:
+
+```yaml
+- type: file_content
+  config:
+    path: /etc/ssh/sshd_config
+    regex: "(?i)^\\s*PermitRootLogin[\\s=]+\"?(yes|without-password|prohibit-password)"
+    clean_regex: "(?i)^\\s*PermitRootLogin[\\s=]+\"?no\"?\\s*$"
+    clean_before: "(?i)^\\s*Match\\s"
+    clean_unless: "(?i)^\\s*Include[\\s=]"
+```
+
+- A step is clean when `clean_regex` matches and `regex` does not. For `file_content` the path must be absolute and a regular file that is not empty. For `version_cmd` the program must be given with its absolute path (`/usr/bin/ssh`, not `ssh`), end with `exit_code` (or 0), print nothing to stderr, and match `clean_regex` on stdout.
+- The agent checks only the path of the program itself. In `["/bin/sh", "-c", "..."]`, use absolute paths inside the script too: `PATH` and the working directory still apply there.
+- `clean_before` is for `file_content` only. Here it stops a `PermitRootLogin no` inside a `Match` block, which applies to some users only, from counting for the whole host.
+- `clean_unless` is for `file_content` only. If it matches any line of the file, also below `clean_before`, the step is not clean. Here an `Include` may bring in settings that the step does not read. An invalid value also means not clean. It never changes what `regex` finds.
+- `clean_regex` and `clean_before` follow `multiline`, like `regex`. In a multiline step, and for `version_cmd`, `^` and `$` mean the start and end of the whole text unless the pattern starts with `(?m)`. `clean_unless` is always tried on each line, and in a multiline step also on the whole text.
+- A template is clean when it did not match and **every** step for this system is clean, also with `logic: any`. `file_search` and `file_hash` steps are never clean.
+- Each template speaks only for itself. A template that failed resolves nothing, and does not stop the others. A step fails when a file, `root_path` or command is missing, when a command is killed, times out or exits with another code than `exit_code` (or 0), and when `file_search` could not read a folder. A missing file or command is never proof of a fix.
+- A scan resolves nothing at all when it was cancelled, or limited to selected templates (`--template-id`, `--template`, `--directory`, `--templates`). It then reports only what it found.
+- A coordinated scan (`--scan-id`, which the UI uses) sends the scan ID along. The API uses the clean results only while that scan is the current one and neither cancelled nor failed.
+- Findings from before the upgrade do not name every template that reported them. They need more: every template file loaded, the loaded templates are the ones in the server's last manifest, and every template that can report the finding ran without an error and reads only fixed files.
+- Give each machine its own host ID. On Windows and macOS, and on Linux without `/etc/machine-id`, the agent cannot tell apart two machines that share a host ID, user, home folder and scan root, so a clean result from one could resolve a finding of the other.
+- Without `clean_regex`, or with an invalid one, detection works as usual and findings stay active. Match only what is certainly safe: a wrong `clean_regex` hides a real problem.
 
 ## Risk Scoring & Severity
 

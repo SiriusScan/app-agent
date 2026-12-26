@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"time"
@@ -57,6 +58,7 @@ func ParseTemplateBytes(data []byte) (*types.Template, error) {
 
 	// Set metadata
 	template.LoadedAt = time.Now()
+	template.Checksum = fmt.Sprintf("sha256:%x", sha256.Sum256(data))
 
 	// Set default detection logic if not specified
 	if template.Detection.Logic == "" {

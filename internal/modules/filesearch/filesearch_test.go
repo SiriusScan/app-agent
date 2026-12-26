@@ -383,3 +383,36 @@ func TestRegistration(t *testing.T) {
 		t.Error("no supported OS specified")
 	}
 }
+
+func TestUnfinishedSearchIsIncomplete(t *testing.T) {
+	root := buildTree(t, map[string]string{"a.txt": "bad", "b.txt": "good"})
+	search := func(ctx context.Context) *modules.Result {
+		t.Helper()
+		result, err := (&FileSearchModule{}).Execute(ctx, modules.StepConfig{"root_path": root, "content_regex": "bad"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+
+	if result := search(context.Background()); !result.Matched || result.Incomplete {
+		t.Errorf("complete search: %+v", result)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if result := search(ctx); !result.Incomplete {
+		t.Errorf("cancelled search: %+v", result)
+	}
+
+	// Too large to read. This also fails for root, unlike a file without permissions.
+	large := filepath.Join(root, "large.txt")
+	if err := os.WriteFile(large, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(large, DefaultMaxFileSize+1); err != nil {
+		t.Fatal(err)
+	}
+	if result := search(context.Background()); !result.Matched || !result.Incomplete {
+		t.Errorf("a file could not be read: %+v", result)
+	}
+}

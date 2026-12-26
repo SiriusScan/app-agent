@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SiriusScan/app-agent/internal/template/reporting"
 	"github.com/SiriusScan/go-api/sirius"
 	"github.com/SiriusScan/go-api/sirius/postgres/models"
 )
@@ -123,6 +124,7 @@ func UpdateHostRecord(ctx context.Context, apiBaseURL string, hostData sirius.Ho
 
 // UpdateHostRecordWithEnhancedData sends host data with enhanced JSONB fields (software inventory, system fingerprint, agent metadata).
 // It performs an HTTP POST request to the endpoint {apiBaseURL}/host/with-source.
+// cov is optional. The answer says what became of it.
 func UpdateHostRecordWithEnhancedData(
 	ctx context.Context,
 	apiBaseURL string,
@@ -130,7 +132,12 @@ func UpdateHostRecordWithEnhancedData(
 	softwareInventory map[string]interface{},
 	systemFingerprint map[string]interface{},
 	agentMetadata map[string]interface{},
-) error {
+	cov *reporting.Coverage,
+) (reporting.CoverageAnswer, error) {
+	var answer struct {
+		Coverage reporting.CoverageAnswer `json:"coverage"`
+	}
+
 	// Build enhanced request payload
 	payload := map[string]interface{}{
 		"host": hostData,
@@ -152,10 +159,20 @@ func UpdateHostRecordWithEnhancedData(
 		payload["agent_metadata"] = agentMetadata
 	}
 
+	// This sets sent_at, so nothing slow may come between here and the request.
+	clockMoved := false
+	if cov != nil {
+		if stamped := cov.ForSend(time.Now()); stamped != nil {
+			payload["coverage"] = stamped
+		} else {
+			clockMoved = true
+		}
+	}
+
 	// Marshal the payload to JSON
 	jsonData, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("failed to marshal enhanced host data to JSON: %w", err)
+		return answer.Coverage, fmt.Errorf("failed to marshal enhanced host data to JSON: %w", err)
 	}
 
 	// Construct the target URL
@@ -168,7 +185,7 @@ func UpdateHostRecordWithEnhancedData(
 	// Create the HTTP POST request
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewBuffer(jsonData))
 	if err != nil {
-		return fmt.Errorf("failed to create HTTP request: %w", err)
+		return answer.Coverage, fmt.Errorf("failed to create HTTP request: %w", err)
 	}
 
 	// Set headers
@@ -176,7 +193,7 @@ func UpdateHostRecordWithEnhancedData(
 	req.Header.Set("User-Agent", "SiriusScanAgent/1.0-MVP")
 	key, err := serviceAPIKey()
 	if err != nil {
-		return err
+		return answer.Coverage, err
 	}
 	req.Header.Set("X-API-Key", key)
 
@@ -184,16 +201,20 @@ func UpdateHostRecordWithEnhancedData(
 	client := http.DefaultClient
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to execute HTTP request to %s: %w", targetURL, err)
+		return answer.Coverage, fmt.Errorf("failed to execute HTTP request to %s: %w", targetURL, err)
 	}
 	defer resp.Body.Close()
 
 	// Check the response status code
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
 		bodyBytes, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("received unexpected status code %d from %s: %s", resp.StatusCode, targetURL, string(bodyBytes))
+		return answer.Coverage, fmt.Errorf("received unexpected status code %d from %s: %s", resp.StatusCode, targetURL, string(bodyBytes))
 	}
 
-	// Success
-	return nil
+	// The report is stored. An API that does not know coverage answers without it.
+	_ = json.NewDecoder(resp.Body).Decode(&answer)
+	if clockMoved {
+		answer.Coverage = reporting.CoverageAnswer{Status: reporting.CoverageIgnored, Reason: "clock"}
+	}
+	return answer.Coverage, nil
 }
