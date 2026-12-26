@@ -348,6 +348,11 @@ func (s *Server) receiveFirst(stream pb.HelloService_ConnectStreamServer) (*pb.A
 	case <-timer.C:
 		return nil, &streamError{code: codes.Unavailable, reason: "the agent did not send its first message in time"}
 	case <-place.evicted:
+		select {
+		case in := <-first: // It arrived at the same moment.
+			return in.msg, in.err
+		default:
+		}
 		return nil, &streamError{code: codes.Unavailable, reason: "too many agents are connecting at once, try again later"}
 	case <-s.stopping():
 		return nil, &streamError{code: codes.Unavailable, reason: "the server is stopping"}

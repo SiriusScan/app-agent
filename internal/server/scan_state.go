@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -239,6 +240,10 @@ type agentScanMerge struct {
 	dispatching bool
 }
 
+// errAgentHostUnknown means that DNS gave no answer and nothing else says which
+// host the findings belong to. DNS may answer later.
+var errAgentHostUnknown = errors.New("no DNS answer for the agent's host name")
+
 // dispatched says that this process sent the scan to the agent. Results of other
 // commands count only for agents that already are in the scan's roster.
 func (s *Server) mergeAgentScanState(ctx context.Context, kv scanStateStore, agentID, scanID string,
@@ -282,6 +287,9 @@ func (s *Server) mergeAgentScanState(ctx context.Context, kv scanStateStore, age
 			}
 		}
 		hostIP := s.resolveAgentHostIP(agentID, hostname, primaryIP, dns, scan)
+		if hostIP == "" && dns.uncertain && result.ExitCode == 0 && len(vulns) > 0 {
+			return "", false, errAgentHostUnknown // Do not record success and drop the findings.
+		}
 		now := time.Now().UTC().Format(time.RFC3339)
 		meta.DispatchedAgents = appendUniqueString(meta.DispatchedAgents, agentID)
 		entry := AgentStatusEntry{AgentID: agentID, CompletedAt: now, Status: "completed"}
@@ -406,7 +414,7 @@ func keepEntryFields(original, updated []byte, keys ...string) ([]byte, error) {
 			continue
 		}
 		for i, entry := range oldEntries {
-			if string(entry) == "null" {
+			if string(entry) == "null" || bytes.Equal(entry, newEntries[i]) {
 				continue
 			}
 			merged, err := overlayJSONFields(entry, newEntries[i])

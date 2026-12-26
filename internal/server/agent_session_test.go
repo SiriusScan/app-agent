@@ -9,6 +9,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -647,10 +648,12 @@ func TestResultBytesAreBounded(t *testing.T) {
 
 func TestSilentConnectionsAreBounded(t *testing.T) {
 	srv, _, _, _ := sessionTestServer("")
+	port := 40000
 	open := func(address string, first ...*pb.AgentMessage) (*scriptedStream, <-chan error) {
 		// As in gRPC, the stream context ends when the handler returns.
 		ctx, cancel := context.WithCancel(t.Context())
-		ctx = peer.NewContext(ctx, &peer.Peer{Addr: &net.TCPAddr{IP: net.ParseIP(address), Port: 40000}})
+		port++
+		ctx = peer.NewContext(ctx, &peer.Peer{Addr: &net.TCPAddr{IP: net.ParseIP(address), Port: port}})
 		stream := &scriptedStream{ctx: ctx, incoming: make(chan *pb.AgentMessage, 1), frames: make(chan *pb.ServerMessage, 8)}
 		for _, msg := range first {
 			stream.incoming <- msg
@@ -864,5 +867,61 @@ func TestStreamAcceptsLargeResultsAndReportsTooLargeOnes(t *testing.T) {
 	}
 	if err := send(current, maxAgentMessageSize); status.Code(err) != codes.ResourceExhausted {
 		t.Fatalf("oversized result: %v, want ResourceExhausted", err)
+	}
+}
+
+func TestStreamsOfOneConnectionPushOutTheirOwn(t *testing.T) {
+	var q firstMessageQueue
+	agent := q.enter("192.0.2.66:1000") // same address as the flood
+	for range 10 * maxFirstMessages {
+		q.enter("192.0.2.66:2000")
+	}
+	select {
+	case <-agent.evicted:
+		t.Fatal("a flood over one connection pushed out an agent on another")
+	default:
+	}
+	if q.size() != maxFirstMessages {
+		t.Fatalf("%d waiting", q.size())
+	}
+}
+
+func TestFindingsWithoutHostWaitForDNSAndThenFail(t *testing.T) {
+	const output = `{"summary":{"host":"web-01"},"results":[{"template_id":"CVE-1","matched":true}]}`
+	for _, tc := range []struct {
+		name, status string
+		recovers     bool
+		findings     int
+	}{{"DNS recovers", "completed", true, 1}, {"DNS stays away", "failed", false, 0}} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _, state, _ := sessionTestServer(testScan(t, "completed", "fixture"))
+			srv.resultRetryWindow = 100 * time.Millisecond
+			if tc.recovers {
+				srv.resultRetryWindow = 0 // default
+			}
+			var lookups atomic.Int32
+			srv.lookupHost = func(context.Context, string) ([]string, error) {
+				if lookups.Add(1) > 4 && tc.recovers {
+					return []string{"192.0.2.9"}, nil
+				}
+				return nil, &net.DNSError{Err: "server misbehaving", IsTemporary: true}
+			}
+			if err := srv.saveResult(receivedResult{agentID: "fixture", scanID: "scan-a",
+				result: &pb.CommandResult{Output: output}}); err != nil {
+				t.Fatal(err)
+			}
+			scan := decodeTestScan(t, state.value("currentScan"))
+			meta, err := decodeAgentMetadata(scan.SubScans["agent"].Metadata)
+			if err != nil {
+				t.Fatal(err)
+			}
+			row := agentRow(&meta, "fixture")
+			if scan.Status != tc.status || len(scan.Vulnerabilities) != tc.findings || row == nil || row.Status != tc.status {
+				t.Fatalf("scan %s, findings %v, row %+v", scan.Status, scan.Vulnerabilities, row)
+			}
+			if !tc.recovers && !strings.Contains(row.Error, "DNS did not answer") {
+				t.Fatalf("reason %q", row.Error)
+			}
+		})
 	}
 }

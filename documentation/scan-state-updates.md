@@ -13,8 +13,10 @@ has no final status. The second rule covers agents that finish a scan after the
 server restarted.
 
 When only DNS can match an agent to a scan target, its hostname and ID are looked up
-once, before the compare-and-set, with 1 second for both. A lookup that fails or
-takes too long does not lose the result. Scans without targets need no lookup.
+at the same time, before the compare-and-set, with 1 second for both. If DNS gives no
+answer, the server does not guess a host. Findings go to the primary IP address that
+the agent reports. Without one, the server tries again for up to 2 minutes and then
+marks the agent `failed` with a reason. Scans without targets need no lookup.
 
 Terminal or cancelling scans, disabled/terminal agent sub-scans, and already
 terminal agent outcomes cannot be overwritten by late callbacks. Enabled
@@ -60,16 +62,17 @@ had started, nobody can tell whether the agent got it. The server then ends the
 connection and replies with `"success": false` and `"outcomeUnknown": true`. A
 requester must not say that the command did not run, and must not repeat it by
 itself. If the agent did run it, the output is still saved after it reconnects.
-In a scan, the UI marks such an agent as failed. The first final status wins, so
-findings that arrive later are not added to that scan.
+In a scan, the UI leaves such an agent `pending`, so its result still counts. If the
+agent did not get the scan, the 90 second rule below ends its part.
 
 ## New connections
 
 An agent has 10 seconds to send its first message, and at most 32 connections may
-be waiting for theirs. When all places are taken, a new connection replaces the
-oldest one from the address that holds most of them. The replaced connection ends
-with `Unavailable`, and agents try again. Senders that open connections and stay
-silent therefore cannot keep agents out.
+be waiting for theirs. When all places are taken, a new one replaces the oldest one
+from the TCP connection, or else the address, that holds most of them. The replaced
+one ends with `Unavailable`, and agents try again. A few silent senders therefore
+cannot keep agents out. A flood from many addresses, or over many connections from
+the agents' own address, still can. Use a firewall to limit who reaches the port.
 
 ## Ending scans that no agent will finish
 

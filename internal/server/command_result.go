@@ -173,6 +173,9 @@ func (s *Server) saveResult(received receivedResult) error {
 			return nil
 		}
 		if time.Now().Add(delay).After(deadline) {
+			if errors.Is(err, errAgentHostUnknown) {
+				return s.failUnmatchedResult(received)
+			}
 			return err
 		}
 		s.logger.Warn("Could not save command result, trying again",
@@ -184,6 +187,17 @@ func (s *Server) saveResult(received receivedResult) error {
 		}
 		delay = min(delay*2, maxResultRetryDelay)
 	}
+}
+
+// failUnmatchedResult ends the agent's part of a scan whose findings cannot be
+// matched to a host.
+func (s *Server) failUnmatchedResult(received receivedResult) error {
+	received.result = &pb.CommandResult{ExitCode: 1, Error: fmt.Sprintf(
+		"The findings of agent %s could not be matched to a host, because DNS did not answer. Check DNS on the agent server, then scan again.",
+		received.agentID)}
+	ctx, cancel := context.WithTimeout(context.Background(), resultAttemptTimeout)
+	defer cancel()
+	return s.mergeAgentScanResults(ctx, received, agentScanOutput{})
 }
 
 // agentScanOutput is what a scan result contributes to currentScan.
@@ -268,7 +282,7 @@ func (s *Server) mergeAgentScanResults(ctx context.Context, received receivedRes
 	agentID, scanID := received.agentID, received.scanID
 	merged, err := s.mergeAgentScanState(ctx, kv, agentID, scanID, received.result,
 		output.hostname, output.primaryIP, output.vulnerabilities, received.dispatched)
-	if errors.Is(err, errScanStoreUnavailable) {
+	if errors.Is(err, errScanStoreUnavailable) || errors.Is(err, errAgentHostUnknown) {
 		return err
 	}
 	if err != nil {

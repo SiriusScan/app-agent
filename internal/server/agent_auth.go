@@ -57,8 +57,8 @@ func (s *Server) validateAgentToken(ctx context.Context, agentID, token string) 
 }
 
 // authenticateUntilStop does not wait for a token check when the server stops: the
-// store may be unreachable. An enrollment runs to its end, because a token that was
-// stored and never sent would lock the agent out.
+// store may be unreachable. An enrollment gets the time Stop gives to open streams,
+// because a token that was stored and never sent would lock the agent out.
 func (s *Server) authenticateUntilStop(ctx context.Context, agentID, suppliedToken, credential string) (string, error) {
 	if suppliedToken == "" {
 		return s.authenticateAgent(ctx, agentID, suppliedToken, credential)
