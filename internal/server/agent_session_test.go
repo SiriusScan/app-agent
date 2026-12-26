@@ -1,0 +1,587 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+
+	"github.com/SiriusScan/app-agent/internal/command"
+	"github.com/SiriusScan/app-agent/internal/template/types"
+	pb "github.com/SiriusScan/app-agent/proto/hello"
+	"go.uber.org/zap"
+)
+
+// scriptedStream delivers the messages a test puts in incoming.
+type scriptedStream struct {
+	pb.HelloService_ConnectStreamServer
+	ctx      context.Context
+	incoming chan *pb.AgentMessage
+	frames   chan *pb.ServerMessage
+}
+
+func (s *scriptedStream) Context() context.Context { return s.ctx }
+func (s *scriptedStream) Recv() (*pb.AgentMessage, error) {
+	select {
+	case msg, ok := <-s.incoming:
+		if !ok {
+			return nil, io.EOF
+		}
+		return msg, nil
+	case <-s.ctx.Done():
+		return nil, s.ctx.Err()
+	}
+}
+func (s *scriptedStream) Send(msg *pb.ServerMessage) error {
+	s.frames <- msg
+	return nil
+}
+func (s *scriptedStream) result(result *pb.CommandResult) {
+	s.incoming <- &pb.AgentMessage{Type: pb.MessageType_RESULT, Payload: &pb.AgentMessage_Result{Result: result}}
+}
+func (s *scriptedStream) heartbeat(scans ...string) {
+	s.incoming <- heartbeatMessage("", scans...)
+}
+
+func heartbeatMessage(token string, scans ...string) *pb.AgentMessage {
+	return &pb.AgentMessage{AgentId: "fixture", AuthToken: token, Type: pb.MessageType_HEARTBEAT,
+		Payload: &pb.AgentMessage_Heartbeat{Heartbeat: &pb.HeartbeatMessage{InstanceId: "instance", ActiveScanIds: scans}}}
+}
+
+type fakeResponseStore struct {
+	mu        sync.Mutex
+	err       error
+	attempts  int
+	responses map[string]*command.CommandResponse
+}
+
+func (f *fakeResponseStore) Store(_ context.Context, r *command.CommandResponse) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.attempts++
+	if f.err != nil {
+		return f.err
+	}
+	if f.responses == nil {
+		f.responses = make(map[string]*command.CommandResponse)
+	}
+	f.responses[r.GenerateKey()] = r
+	return nil
+}
+func (f *fakeResponseStore) output(key string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r := f.responses[key]; r != nil {
+		return r.Output
+	}
+	return "<missing>"
+}
+func (f *fakeResponseStore) setErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.err = err
+}
+func (f *fakeResponseStore) attemptCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.attempts
+}
+func (f *fakeResponseStore) Get(context.Context, string) (*command.CommandResponse, error) {
+	return nil, errors.New("unexpected")
+}
+func (f *fakeResponseStore) List(context.Context, string) ([]*command.CommandResponse, error) {
+	return nil, errors.New("unexpected")
+}
+func (f *fakeResponseStore) Delete(context.Context, string) error { return errors.New("unexpected") }
+func (f *fakeResponseStore) Close() error                         { return nil }
+
+const fixtureToken = "fake-existing"
+
+func sessionTestServer(scan string) (*Server, *fakeResponseStore, *fakeScanStateStore, *commandReplyCapture) {
+	srv := authTestServer(&agentAuthKV{present: true, value: `{"agent_id":"fixture","token":"` + fixtureToken + `"}`})
+	responses, replies := &fakeResponseStore{}, &commandReplyCapture{}
+	state := &fakeScanStateStore{values: map[string]string{}}
+	if scan != "" {
+		state.values["currentScan"] = scan
+	}
+	srv.responseStore, srv.scanState, srv.commandReplyPublisher = responses, state, replies.publish
+	srv.resultRetryDelay = 5 * time.Millisecond
+	return srv, responses, state, replies
+}
+
+// connect opens an authenticated stream and consumes the welcome.
+func connect(t *testing.T, srv *Server, scans ...string) (*scriptedStream, <-chan error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	stream := &scriptedStream{ctx: ctx, incoming: make(chan *pb.AgentMessage, 64), frames: make(chan *pb.ServerMessage, 64)}
+	stream.incoming <- heartbeatMessage(fixtureToken, scans...)
+	before := srv.agentConnection("fixture")
+	done := make(chan error, 1)
+	finished := make(chan struct{})
+	go func() {
+		done <- srv.ConnectStream(stream)
+		close(finished)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-finished
+	})
+	if msg := awaitTestValue(t, stream.frames); msg.GetId() != "welcome-status" {
+		t.Fatalf("no welcome: %v", msg)
+	}
+	eventually(t, "stream registration", func() bool {
+		conn := srv.agentConnection("fixture")
+		return conn != nil && conn != before
+	})
+	return stream, done
+}
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func commandReplies(t *testing.T, capture *commandReplyCapture) map[string]CommandResponse {
+	t.Helper()
+	replies := make(map[string]CommandResponse)
+	for _, reply := range capture.snapshot() {
+		var envelope struct {
+			CorrelationID string          `json:"correlationId"`
+			Response      CommandResponse `json:"response"`
+		}
+		if err := json.Unmarshal([]byte(reply.body), &envelope); err != nil {
+			t.Fatal(err)
+		}
+		replies[envelope.CorrelationID] = envelope.Response
+	}
+	return replies
+}
+
+func queueCommand(t *testing.T, srv *Server, text, id string) {
+	t.Helper()
+	srv.processQueueCommand(commandReplyJSON(t, correlatedCommand(map[string]interface{}{
+		"command": text, "timestamp": "same-time", "target": map[string]string{"type": "agent", "id": "fixture"},
+	}, id)))
+}
+
+func TestConnectStreamStatusCodes(t *testing.T) {
+	outage := errors.New("synthetic outage at 10.0.0.9")
+	enrolled := `{"agent_id":"fixture","token":"fake-existing","credential_id":"ref"}`
+	for _, tc := range []struct {
+		name  string
+		kv    *agentAuthKV
+		token string
+		deny  bool
+		want  codes.Code
+	}{
+		{"read outage with token", &agentAuthKV{readErr: outage}, "fake-existing", false, codes.Unavailable},
+		{"read outage without token", &agentAuthKV{readErr: outage}, "", false, codes.Unavailable},
+		{"write outage", &agentAuthKV{createErr: outage}, "", false, codes.Unavailable},
+		{"no store", nil, "fake-existing", false, codes.Unavailable},
+		{"unknown token", &agentAuthKV{}, "fake-existing", false, codes.Unauthenticated},
+		{"wrong token", &agentAuthKV{present: true, value: enrolled}, "fake-wrong", false, codes.Unauthenticated},
+		{"malformed record", &agentAuthKV{present: true, value: "{"}, "fake-existing", false, codes.Unauthenticated},
+		{"token required", &agentAuthKV{present: true, value: enrolled}, "", false, codes.Unauthenticated},
+		{"enrollment refused", &agentAuthKV{}, "", true, codes.PermissionDenied},
+		{"credential revoked", &agentAuthKV{present: true, value: enrolled}, "fake-existing", true, codes.PermissionDenied},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := authTestServer(nil)
+			if tc.kv != nil {
+				srv.kvStore = tc.kv
+			}
+			srv.SetEnrollmentAuthorizer(&fixedEnrollmentAuthorizer{reject: tc.deny, revoked: tc.deny})
+			if !tc.deny {
+				srv.SetEnrollmentAuthorizer(nil)
+			}
+			err := srv.ConnectStream(authTestStream(tc.token))
+			got := status.Convert(err)
+			if got.Code() != tc.want {
+				t.Fatalf("got %s, want %s: %v", got.Code(), tc.want, err)
+			}
+			if !strings.Contains(got.Message(), "agent token authentication failed") {
+				t.Fatalf("old agents cannot recognise %q", got.Message())
+			}
+			if strings.Contains(got.Message(), "synthetic") || strings.Contains(got.Message(), "fake-") {
+				t.Fatalf("internal detail sent to agent: %q", got.Message())
+			}
+		})
+	}
+}
+
+func TestTokenCheckKeepsLastSeenRefresh(t *testing.T) {
+	kv := &casAuthKV{agentAuthKV: agentAuthKV{present: true, value: `{"agent_id":"fixture","token":"fake-existing"}`}}
+	srv := authTestServer(kv)
+	if err := srv.ConnectStream(authTestStream("fake-existing")); !errors.Is(err, io.EOF) {
+		t.Fatal(err)
+	}
+	if kv.swaps != 1 {
+		t.Fatalf("last-seen refreshed %d times, want 1", kv.swaps)
+	}
+}
+
+type casAuthKV struct {
+	agentAuthKV
+	swaps int
+}
+
+func (s *casAuthKV) CompareAndSetValue(context.Context, string, string, string) (bool, error) {
+	s.swaps++
+	return true, nil
+}
+
+func TestNewerConnectionEndsOlderAtOnce(t *testing.T) {
+	srv, _, _, _ := sessionTestServer("")
+	_, oldDone := connect(t, srv)
+	connect(t, srv)
+	if err := awaitTestValue(t, oldDone); status.Code(err) != codes.Aborted {
+		t.Fatalf("older stream ended with %v, want Aborted", err)
+	}
+	if srv.agentConnection("fixture") == nil {
+		t.Fatal("older stream removed the newer one")
+	}
+}
+
+func TestServerStopEndsStreamsAsUnavailable(t *testing.T) {
+	srv, _, _, _ := sessionTestServer("")
+	srv.syncCtx, srv.syncCancel = context.WithCancel(context.Background())
+	_, done := connect(t, srv)
+	srv.Stop()
+	if err := awaitTestValue(t, done); status.Code(err) != codes.Unavailable {
+		t.Fatalf("got %v, want Unavailable", err)
+	}
+}
+
+func TestConnectedAgentsAreWrittenInOrder(t *testing.T) {
+	srv, _, _, _ := sessionTestServer("")
+	firstWrite, release := make(chan struct{}), make(chan struct{})
+	var mu sync.Mutex
+	var written []string
+	srv.writeAgentList = func(_ context.Context, list string) error {
+		mu.Lock()
+		first := len(written) == 0
+		mu.Unlock()
+		if first {
+			close(firstWrite)
+			<-release
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		written = append(written, list)
+		return nil
+	}
+	a, b := newAgentConn(authTestStream("")), newAgentConn(authTestStream(""))
+	srv.registerAgent("a", a)
+	awaitTestValue(t, firstWrite)
+	// These return although the first write hangs, and only the last state counts.
+	srv.registerAgent("b", b)
+	srv.unregisterAgent("a", a)
+	close(release)
+	srv.background.Wait()
+	mu.Lock()
+	defer mu.Unlock()
+	if fmt.Sprint(written) != `[["a"] ["b"]]` {
+		t.Fatalf("lists written: %v", written)
+	}
+}
+
+func TestIdenticalCommandsKeepTheirOwnOutput(t *testing.T) {
+	for _, newAgent := range []bool{true, false} {
+		t.Run(fmt.Sprintf("echoes command ID=%v", newAgent), func(t *testing.T) {
+			srv, responses, _, replies := sessionTestServer("")
+			stream, _ := connect(t, srv)
+			var sent []*pb.ServerMessage
+			var wg sync.WaitGroup
+			for _, id := range []string{"user-one", "user-two"} {
+				wg.Add(1)
+				go func() { defer wg.Done(); queueCommand(t, srv, "whoami", id) }()
+			}
+			wg.Wait()
+			for range 2 {
+				sent = append(sent, awaitTestValue(t, stream.frames))
+			}
+			order := []int{0, 1} // Old agents answer in order.
+			if newAgent {
+				order = []int{1, 0}
+			}
+			for _, i := range order {
+				result := &pb.CommandResult{Command: "whoami", Output: "output for " + sent[i].Id}
+				if newAgent {
+					result.CommandId = sent[i].Id
+				}
+				stream.result(result)
+				ack := awaitTestValue(t, stream.frames).GetAcknowledgment()
+				want := "whoami"
+				if newAgent {
+					want = sent[i].Id
+				}
+				if ack.GetCommandId() != want {
+					t.Fatalf("acknowledged %q, want %q", ack.GetCommandId(), want)
+				}
+			}
+			for _, id := range []string{"user-one", "user-two"} {
+				commandID := "fixture:" + id
+				if got := commandReplies(t, replies)[id].CommandID; got != commandID {
+					t.Fatalf("reply names command %q, want %q", got, commandID)
+				}
+				if got := responses.output("cmd:response:fixture:" + commandID); got != "output for "+commandID {
+					t.Fatalf("%s got %q", id, got)
+				}
+			}
+		})
+	}
+}
+
+func TestLegacyRequestKeepsTimestampCommandID(t *testing.T) {
+	srv, _, _, replies := sessionTestServer("")
+	stream, _ := connect(t, srv)
+	srv.processQueueCommand(`{"command":"whoami","timestamp":"T1","target":{"type":"agent","id":"fixture"}}`)
+	if got := awaitTestValue(t, stream.frames).Id; got != "fixture:T1" {
+		t.Fatalf("command ID %q", got)
+	}
+	var reply CommandResponse
+	if err := json.Unmarshal([]byte(replies.snapshot()[0].body), &reply); err != nil || reply.CommandID != "fixture:T1" {
+		t.Fatalf("reply %+v, %v", reply, err)
+	}
+}
+
+func TestResultAfterReconnectIsStoredOnlyUnderOwnID(t *testing.T) {
+	srv, responses, _, _ := sessionTestServer("")
+	first, _ := connect(t, srv)
+	queueCommand(t, srv, "whoami", "request")
+	id := awaitTestValue(t, first.frames).Id
+
+	second, _ := connect(t, srv)
+	second.result(&pb.CommandResult{Command: "whoami", CommandId: id, Output: "late"})
+	awaitTestValue(t, second.frames)
+	second.result(&pb.CommandResult{Command: "whoami", CommandId: "other:request", Output: "forged"})
+	awaitTestValue(t, second.frames)
+	if got := responses.output("cmd:response:fixture:fixture:request"); got != "late" {
+		t.Fatalf("result after reconnect: %q", got)
+	}
+	if n := responses.attemptCount(); n != 1 {
+		t.Fatalf("stored %d results, want only the agent's own", n)
+	}
+}
+
+func TestPendingCommandsAreBounded(t *testing.T) {
+	srv, _, _, replies := sessionTestServer("")
+	stream, _ := connect(t, srv)
+	conn := srv.agentConnection("fixture")
+	for i := 1; i < maxPendingCommands; i++ { // The welcome is the first one.
+		if err := conn.track(&pendingCommand{id: fmt.Sprint(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queueCommand(t, srv, "whoami", "one-too-many")
+	if reply := commandReplies(t, replies)["one-too-many"]; reply.Success || !strings.Contains(reply.Error, "unanswered") {
+		t.Fatalf("reply %+v", reply)
+	}
+	if len(stream.frames) != 0 || srv.agentConnection("fixture") != conn {
+		t.Fatal("command sent, or healthy connection dropped")
+	}
+	for i := range 2 * maxCommandHistory {
+		srv.recordCommand(&CommandStatus{ID: fmt.Sprint(i)})
+	}
+	if len(srv.commands) != maxCommandHistory {
+		t.Fatalf("history holds %d commands", len(srv.commands))
+	}
+}
+
+func TestTemplatePushLetsAgentsConnect(t *testing.T) {
+	srv, stream := newTestServerWithAgent(zap.NewNop())
+	defer srv.syncCancel()
+	free := false
+	stream.onSend = func() error {
+		// A new connection needs this lock.
+		if free = srv.agentsMutex.TryLock(); free {
+			srv.agentsMutex.Unlock()
+		}
+		return nil
+	}
+	manager := &ServerTemplateManager{server: srv, logger: srv.logger}
+	if err := manager.pushToAgents(t.Context(), &types.Template{ID: "fixture"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !free {
+		t.Fatal("agent list is locked while a command is sent")
+	}
+}
+
+const (
+	scanCommand = "internal:template-scan --all --scan-id=scan-a"
+	// The address matches the scan target, so no name lookup is needed.
+	scanOutput = `{"summary":{"primary_ip":"192.0.2.7"}}`
+)
+
+func TestResultIsMergedAndAcknowledgedAfterOutage(t *testing.T) {
+	srv, responses, state, _ := sessionTestServer(testScan(t, "completed", "fixture"))
+	stream, _ := connect(t, srv)
+	queueCommand(t, srv, scanCommand, "scan-request")
+	id := awaitTestValue(t, stream.frames).Id
+	responses.setErr(errors.New("synthetic outage"))
+	stream.result(&pb.CommandResult{Command: scanCommand, Output: scanOutput, CommandId: id})
+	eventually(t, "retries", func() bool { return responses.attemptCount() > 2 })
+
+	// Heartbeats are still handled, and the scan stays active although this
+	// heartbeat does not list it.
+	conn := srv.agentConnection("fixture")
+	conn.finishScan("scan-a")
+	stream.heartbeat("other-scan")
+	eventually(t, "heartbeat during outage", func() bool { return conn.hasScan("other-scan") })
+	if !srv.agentWorksOn("fixture", "scan-a") {
+		t.Fatal("scan counts as abandoned while its result is being saved")
+	}
+	if len(stream.frames) != 0 {
+		t.Fatal("result acknowledged before it was stored")
+	}
+
+	responses.setErr(nil)
+	if got := awaitTestValue(t, stream.frames).GetAcknowledgment().GetCommandId(); got != id {
+		t.Fatalf("acknowledged %q", got)
+	}
+	if scan := decodeTestScan(t, state.value("currentScan")); scan.Status != "completed" {
+		t.Fatalf("result not merged: %+v", scan)
+	}
+	eventually(t, "release of the scan", func() bool { return !srv.agentWorksOn("fixture", "scan-a") })
+}
+
+func TestUnsavedResultMakesAgentSendItAgain(t *testing.T) {
+	srv, responses, _, _ := sessionTestServer("")
+	srv.resultRetryWindow = 20 * time.Millisecond
+	stream, done := connect(t, srv)
+	responses.setErr(errors.New("synthetic outage"))
+	stream.result(&pb.CommandResult{Command: "whoami", CommandId: "fixture:request"})
+	if err := awaitTestValue(t, done); status.Code(err) != codes.Unavailable {
+		t.Fatalf("got %v, want Unavailable", err)
+	}
+	if len(stream.frames) != 0 {
+		t.Fatal("unsaved result acknowledged")
+	}
+}
+
+func TestResultOfUnknownDispatchNeedsRosterEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		roster []string
+		want   bool
+	}{{"in roster", []string{"fixture", "other"}, true}, {"not in roster", []string{"other"}, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _, state, _ := sessionTestServer(testScan(t, "completed", tc.roster...))
+			before := state.value("currentScan")
+			stream, _ := connect(t, srv, "scan-a")
+			stream.result(&pb.CommandResult{Command: scanCommand, Output: scanOutput, CommandId: "fixture:earlier-process"})
+			awaitTestValue(t, stream.frames)
+			if merged := state.value("currentScan") != before; merged != tc.want {
+				t.Fatalf("merged=%v, want %v", merged, tc.want)
+			}
+		})
+	}
+	t.Run("sent before reconnect", func(t *testing.T) {
+		srv, _, state, _ := sessionTestServer(testScan(t, "completed", "other"))
+		before := state.value("currentScan")
+		first, _ := connect(t, srv)
+		queueCommand(t, srv, scanCommand, "scan-request")
+		id := awaitTestValue(t, first.frames).Id
+		second, _ := connect(t, srv, "scan-a")
+		second.result(&pb.CommandResult{Command: scanCommand, Output: scanOutput, CommandId: id})
+		awaitTestValue(t, second.frames)
+		if state.value("currentScan") == before {
+			t.Fatal("result of a command this server sent was refused")
+		}
+	})
+}
+
+func TestScanCommandForEndedScanIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		edit  func(*fakeScanStateStore)
+		sends bool
+	}{
+		{"running", func(*fakeScanStateStore) {}, true},
+		{"cancelling", func(f *fakeScanStateStore) { f.editScan(t, "cancelling", "") }, false},
+		{"completed", func(f *fakeScanStateStore) { f.editScan(t, "completed", "") }, false},
+		{"agent part failed", func(f *fakeScanStateStore) { f.editScan(t, "running", "failed") }, false},
+		{"read error", func(f *fakeScanStateStore) { f.editScan(t, "completed", ""); f.readErr = errors.New("synthetic") }, true},
+		{"missing", func(f *fakeScanStateStore) { delete(f.values, "currentScan") }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _, state, replies := sessionTestServer(testScan(t, "running", "fixture"))
+			stream, _ := connect(t, srv)
+			tc.edit(state)
+			queueCommand(t, srv, scanCommand, "scan-request")
+			reply := commandReplies(t, replies)["scan-request"]
+			if reply.Success != tc.sends || (len(stream.frames) == 1) != tc.sends {
+				t.Fatalf("reply %+v, frames %d, want sent=%v", reply, len(stream.frames), tc.sends)
+			}
+			if srv.agentWorksOn("fixture", "scan-a") != tc.sends {
+				t.Fatal("scan activity does not match the dispatch")
+			}
+		})
+	}
+}
+
+func TestStreamAcceptsLargeResultsAndReportsTooLargeOnes(t *testing.T) {
+	srv, responses, _, _ := sessionTestServer("")
+	server := grpc.NewServer(srv.streamOptions()...)
+	pb.RegisterHelloServiceServer(server, srv)
+	listener := bufconn.Listen(1 << 20)
+	t.Cleanup(server.Stop)
+	go func() { _ = server.Serve(listener) }()
+	client, err := grpc.NewClient("passthrough:///bufnet", grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return listener.Dial() }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	open := func() pb.HelloService_ConnectStreamClient {
+		stream, err := pb.NewHelloServiceClient(client).ConnectStream(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.Send(heartbeatMessage(fixtureToken)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stream.Recv(); err != nil {
+			t.Fatal(err)
+		}
+		return stream
+	}
+	send := func(stream pb.HelloService_ConnectStreamClient, size int) error {
+		_ = stream.Send(&pb.AgentMessage{Type: pb.MessageType_RESULT, Payload: &pb.AgentMessage_Result{
+			Result: &pb.CommandResult{Command: "whoami", CommandId: "fixture:big", Output: strings.Repeat("x", size)}}})
+		_, err := stream.Recv()
+		return err
+	}
+	old := open()
+	if err := send(old, 8<<20); err != nil {
+		t.Fatalf("8 MB result refused: %v", err)
+	}
+	if got := len(responses.output("cmd:response:fixture:fixture:big")); got != 8<<20 {
+		t.Fatalf("stored %d bytes", got)
+	}
+	current := open()
+	if _, err := old.Recv(); status.Code(err) != codes.Aborted {
+		t.Fatalf("replaced agent sees %v, want Aborted", err)
+	}
+	if err := send(current, maxAgentMessageSize); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("oversized result: %v, want ResourceExhausted", err)
+	}
+}

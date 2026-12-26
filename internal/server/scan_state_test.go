@@ -104,7 +104,7 @@ func testMerge(t *testing.T, f *fakeScanStateStore, agent string, exit int32) *a
 	s := &Server{logger: zap.NewNop()}
 	merged, err := s.mergeAgentScanState(context.Background(), f, agent, "scan-a",
 		&pb.CommandResult{ExitCode: exit, Error: "test failure"}, "", agent,
-		[]goapistore.VulnerabilitySummary{{ID: "finding-" + agent, ScanSource: "agent", AgentID: agent}})
+		[]goapistore.VulnerabilitySummary{{ID: "finding-" + agent, ScanSource: "agent", AgentID: agent}}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +183,7 @@ func TestAgentScanMergeRejectsInvalidStateAndInput(t *testing.T) {
 	for _, raw := range []string{"not-base64", base64Encode([]byte("null")), base64Encode([]byte("{")), base64Encode([]byte("[]"))} {
 		f := &fakeScanStateStore{values: map[string]string{"currentScan": raw}}
 		s := &Server{logger: zap.NewNop()}
-		if _, err := s.mergeAgentScanState(context.Background(), f, "192.0.2.1", "scan-a", &pb.CommandResult{}, "", "192.0.2.1", nil); err == nil {
+		if _, err := s.mergeAgentScanState(context.Background(), f, "192.0.2.1", "scan-a", &pb.CommandResult{}, "", "192.0.2.1", nil, true); err == nil {
 			t.Fatalf("invalid state accepted: %q", raw)
 		}
 		if f.writes != 0 {
@@ -192,10 +192,10 @@ func TestAgentScanMergeRejectsInvalidStateAndInput(t *testing.T) {
 	}
 	s := &Server{logger: zap.NewNop()}
 	f := &fakeScanStateStore{values: map[string]string{"currentScan": testScan(t, "running", "192.0.2.1")}}
-	if _, err := s.mergeAgentScanState(context.Background(), f, "192.0.2.1", "", &pb.CommandResult{}, "", "", nil); err == nil {
+	if _, err := s.mergeAgentScanState(context.Background(), f, "192.0.2.1", "", &pb.CommandResult{}, "", "", nil, true); err == nil {
 		t.Fatal("empty scan ID accepted")
 	}
-	if _, err := s.mergeAgentScanState(context.Background(), f, "192.0.2.1", "scan-a", nil, "", "", nil); err == nil {
+	if _, err := s.mergeAgentScanState(context.Background(), f, "192.0.2.1", "scan-a", nil, "", "", nil, true); err == nil {
 		t.Fatal("nil result accepted")
 	}
 	if f.reads != 0 {
@@ -276,7 +276,7 @@ func TestAgentScanConcurrentCallbacksKeepBothResults(t *testing.T) {
 		go func(id string) {
 			defer wg.Done()
 			merged, err := s.mergeAgentScanState(context.Background(), f, id, "scan-a", &pb.CommandResult{}, "", id,
-				[]goapistore.VulnerabilitySummary{{ID: id, ScanSource: "agent", AgentID: id}})
+				[]goapistore.VulnerabilitySummary{{ID: id, ScanSource: "agent", AgentID: id}}, true)
 			if err != nil || merged == nil {
 				t.Errorf("callback failed: %v", err)
 			}

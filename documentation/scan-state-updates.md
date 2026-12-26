@@ -5,7 +5,12 @@ The agent server compares the exact stored base64 value before replacing it,
 using the same Lua `GET` comparison and `SET ... KEEPTTL` contract as go-api.
 A failed comparison triggers a fresh read, identity check, lifecycle check, and
 merge, bounded to eight attempts. Missing current scans are never recreated.
-Store errors and malformed state fail closed. No new wire fields are required.
+Store errors and malformed state fail closed.
+
+A result counts only when this server process sent the scan command to that
+agent, or when the agent is already in the scan's `dispatched_agents` roster and
+has no final status. The second rule covers agents that finish a scan after the
+server restarted.
 
 Terminal or cancelling scans, disabled/terminal agent sub-scans, and already
 terminal agent outcomes cannot be overwritten by late callbacks. Enabled
@@ -27,11 +32,57 @@ cannot lose an agent or label a failure successful. Existing terminal or
 cancelling projections are preserved. Other components writing these keys must
 also use conditional updates/creation to avoid overwriting accepted results.
 
+## Saving results
+
+The server acknowledges a result after it is stored and merged, or after it is
+refused for good because the scan or the agent's part of it has ended. While
+Valkey is unavailable the server tries again for 2 minutes with growing delays.
+Heartbeats keep flowing and the scan counts as active during that time. If the
+result still cannot be saved it is not acknowledged. Agents that support
+redelivery are then disconnected with `Unavailable`, so they reconnect and send
+the result again. Older agents cannot resend it, and the supervisor ends their
+part of the scan.
+
+## Ending scans that no agent will finish
+
+The agent server checks `currentScan` every 5 seconds.
+
+| Situation | Time limit | Outcome |
+| --- | --- | --- |
+| The agent is not connected, or is connected but no longer has the scan | 90 seconds without a break (`AGENT_SCAN_DISCONNECT_GRACE`, 10s to 1h) | agent `failed` |
+| The agent still works on the scan | 6 hours after `started_at`, or after the server first saw the row (`AGENT_SCAN_MAX_DURATION`, 1m to 168h) | agent `failed` |
+| The scan or its agent part is `cancelling`, or the scan ended while agents were unfinished | next check | unfinished agents and the agent part `cancelled` |
+| The agent part is open but no agent has work left, for example because the browser closed while an older UI was dispatching | same as the disconnect grace period | settled from its rows, or `failed` when no agent was given the scan |
+
+Both settings are Go durations such as `2m`. The server ignores an unusable value,
+uses the default and logs a warning. Keep the grace period above 60 seconds: that
+is the longest an agent waits between connection attempts.
+
+So a scan whose agents are gone ends at most 95 seconds after the server notices.
+A lost network connection is noticed within 50 seconds by gRPC keepalive. After a
+server restart or a Valkey outage the 90 seconds start again, because agents
+could not sign in before.
+
+Each agent row gets a reason in `error`. The first final status of an agent stays:
+a result that arrives later is acknowledged and ignored. Hosts and findings that
+are already stored are never removed. A failed or malformed read changes nothing.
+
+Agents that still work on a scan that ended, is being cancelled, was replaced or
+was reset receive `CANCEL_SCAN`. So does an agent whose own part has already
+failed or was cancelled. The message is repeated after 30 seconds if the agent
+still lists the scan. Agents that predate `CANCEL_SCAN` finish the scan and their
+result is ignored. A command for a scan that has ended or is being cancelled is
+refused before it reaches the agent.
+
+`agent_scan:{scanID}` is compared with `currentScan` on every check and repaired
+when another writer replaced it.
+
 ## Verification
 
 - `go test -race ./internal/server`
 - `go test -race ./...`
 - `go vet ./...`
+- The supervisor rules run on an injected clock: `go test -race ./internal/server -run Supervisor`
 - Optional: `SIRIUS_TEST_VALKEY_ADDR=host:port go test -race ./internal/server -run TestAgentScanStateStoreIntegration`
 
 The optional integration test uses only a fresh random expiring test key.
