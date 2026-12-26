@@ -211,10 +211,23 @@ func TestHostIsGuessedOnlyWhenDNSAnswered(t *testing.T) {
 	}
 }
 
-func TestServerFailureForShortNameMeansUnknown(t *testing.T) {
+func TestLookupFailure(t *testing.T) {
 	failure := &net.DNSError{Err: "server misbehaving", IsTemporary: true}
-	timeout := &net.DNSError{Err: "i/o timeout", IsTimeout: true}
-	if !nameUnknown("web-01", failure) || nameUnknown("web-01.example.test", failure) || nameUnknown("web-01", timeout) {
-		t.Fatal("wrong reading of a DNS error")
+	for _, tc := range []struct {
+		name             string
+		err              error
+		uncertain, retry bool
+	}{
+		{"web-01", nil, false, false},
+		{"web-01", &net.DNSError{Err: "no such host", IsNotFound: true}, false, false},
+		{"web-01", failure, true, false},
+		{"web-01.example.test", failure, true, true},
+		{"web-01", &net.DNSError{Err: "i/o timeout", IsTimeout: true}, true, true},
+		{"web-01", &net.DNSError{Err: "dial udp: connection refused", IsTemporary: true}, true, true},
+		{"web-01", context.DeadlineExceeded, true, true},
+	} {
+		if uncertain, retry := lookupFailure(tc.name, tc.err); uncertain != tc.uncertain || retry != tc.retry {
+			t.Errorf("%s, %v: uncertain %v, retry %v", tc.name, tc.err, uncertain, retry)
+		}
 	}
 }

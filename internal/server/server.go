@@ -1493,17 +1493,25 @@ type agentLookup struct {
 	// uncertain says that DNS gave no answer for a name. That is not the same as
 	// an answer that the name does not exist.
 	uncertain bool
+	// retry says that DNS may answer later.
+	retry bool
 }
 
-// nameUnknown tells "there is no such name" from "DNS gave no answer". Many
-// resolvers, such as systemd-resolved, report a server failure for every name
-// without a dot that they do not know, so for those it means the same.
-func nameUnknown(name string, err error) bool {
-	var dnsErr *net.DNSError
-	if !errors.As(err, &dnsErr) || dnsErr.IsTimeout {
-		return false
+// lookupFailure says whether DNS left it open if a name exists, and whether asking
+// again can help. Many resolvers, such as systemd-resolved, always report a server
+// failure for a name without a dot that they do not know, so that is no outage.
+func lookupFailure(name string, err error) (uncertain, retry bool) {
+	if err == nil {
+		return false, false
 	}
-	return dnsErr.IsNotFound || !strings.Contains(name, ".")
+	var dnsErr *net.DNSError
+	if !errors.As(err, &dnsErr) {
+		return true, true
+	}
+	if dnsErr.IsNotFound {
+		return false, false
+	}
+	return true, strings.Contains(name, ".") || dnsErr.Err != "server misbehaving"
 }
 
 // agentAddresses resolves the agent's names when only DNS can match it to a scan
@@ -1542,19 +1550,20 @@ func (s *Server) agentAddresses(ctx context.Context, kv scanStateStore, agentID,
 		names = append(names, agentID)
 	}
 	found := make([][]string, len(names))
-	failed := make([]bool, len(names))
+	uncertain, retry := make([]bool, len(names)), make([]bool, len(names))
 	var lookups sync.WaitGroup
 	for i, name := range names {
 		lookups.Add(1)
 		go func() {
 			defer lookups.Done()
 			addresses, err := lookup(ctx, name)
-			failed[i] = err != nil && !nameUnknown(name, err)
+			uncertain[i], retry[i] = lookupFailure(name, err)
 			found[i] = addresses
 		}()
 	}
 	lookups.Wait()
-	return agentLookup{addresses: slices.Concat(found...), uncertain: slices.Contains(failed, true)}, nil
+	return agentLookup{addresses: slices.Concat(found...), uncertain: slices.Contains(uncertain, true),
+		retry: slices.Contains(retry, true)}, nil
 }
 
 // resolveAgentHostIP determines the correct target IP for an agent that reported scan results.

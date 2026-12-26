@@ -894,6 +894,8 @@ func TestStreamsOfOneConnectionPushOutTheirOwn(t *testing.T) {
 func TestFindingsWithoutHostWaitForDNSAndThenFail(t *testing.T) {
 	silence := &net.DNSError{Err: "i/o timeout", IsTimeout: true}
 	unknown := &net.DNSError{Err: "no such host", IsNotFound: true}
+	resolved := &net.DNSError{Err: "server misbehaving", IsTemporary: true} // systemd-resolved, short name
+	free := []goapistore.HostEntry{{ID: "192.0.2.50", IP: "192.0.2.50"}}    // of another machine
 	const output = `{"summary":{"host":"web-01"},"results":[{"template_id":"CVE-1","matched":true}]}`
 	for _, tc := range []struct {
 		name, status string
@@ -901,21 +903,28 @@ func TestFindingsWithoutHostWaitForDNSAndThenFail(t *testing.T) {
 		recovers     bool
 		findings     int
 		reason       string
+		hosts        []goapistore.HostEntry
 	}{
-		{"DNS recovers", "completed", silence, true, 1, ""},
-		{"DNS stays away", "failed", silence, false, 0, "DNS did not answer"},
-		{"name unknown", "failed", unknown, false, 0, "does not lead to a host"},
+		{"DNS recovers", "completed", silence, true, 1, "", nil},
+		{"DNS stays away", "failed", silence, false, 0, "DNS did not answer", free},
+		{"name unknown", "failed", unknown, false, 0, "does not lead to a host", nil},
+		{"short name, server failure", "failed", resolved, false, 0, "does not lead to a host", free},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srv, _, state, _ := sessionTestServer(testScan(t, "completed", "fixture"))
+			before := decodeTestScan(t, testScan(t, "completed", "fixture"))
+			before.Hosts = tc.hosts
+			srv, _, state, _ := sessionTestServer(encodeTestScan(t, before))
 			srv.resultRetryWindow = 100 * time.Millisecond
 			if tc.recovers {
 				srv.resultRetryWindow = 0 // default
 			}
 			var lookups atomic.Int32
-			srv.lookupHost = func(context.Context, string) ([]string, error) {
+			srv.lookupHost = func(_ context.Context, name string) ([]string, error) {
 				if lookups.Add(1) > 4 && tc.recovers {
 					return []string{"192.0.2.9"}, nil
+				}
+				if name == "fixture" && !errors.Is(tc.dns, resolved) {
+					return nil, unknown
 				}
 				return nil, tc.dns
 			}
@@ -931,6 +940,12 @@ func TestFindingsWithoutHostWaitForDNSAndThenFail(t *testing.T) {
 			row := agentRow(&meta, "fixture")
 			if scan.Status != tc.status || len(scan.Vulnerabilities) != tc.findings || row == nil || row.Status != tc.status {
 				t.Fatalf("scan %s, findings %v, row %+v", scan.Status, scan.Vulnerabilities, row)
+			}
+			if tc.hosts != nil && len(scan.Hosts[0].Sources) != 0 {
+				t.Fatalf("a failed agent claimed another machine: %+v", scan.Hosts)
+			}
+			if !tc.recovers && errors.Is(tc.dns, resolved) && lookups.Load() > 2 {
+				t.Fatalf("%d lookups, want no retry", lookups.Load())
 			}
 			if !strings.Contains(row.Error, tc.reason) {
 				t.Fatalf("reason %q", row.Error)

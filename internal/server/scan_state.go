@@ -256,6 +256,9 @@ func (s *Server) mergeAgentScanState(ctx context.Context, kv scanStateStore, age
 	if err != nil {
 		return nil, err
 	}
+	if result.ExitCode != 0 {
+		dns.uncertain = true // A failed agent has no findings, so never guess a host for it.
+	}
 	var merged *agentScanMerge
 	changed, err := updateScanState(ctx, kv, "currentScan", false, func(raw string, _ bool) (string, bool, error) {
 		merged = nil
@@ -289,7 +292,7 @@ func (s *Server) mergeAgentScanState(ctx context.Context, kv scanStateStore, age
 		hostIP := s.resolveAgentHostIP(agentID, hostname, primaryIP, dns, scan)
 		// Never record success and drop the findings.
 		unmatched := hostIP == "" && result.ExitCode == 0 && len(vulns) > 0
-		if unmatched && dns.uncertain {
+		if unmatched && dns.retry {
 			return "", false, errAgentHostUnknown
 		}
 		now := time.Now().UTC().Format(time.RFC3339)
