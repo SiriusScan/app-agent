@@ -78,16 +78,7 @@ func (e *Executor) ExecuteTemplate(ctx context.Context, template *types.Template
 	// Calculate risk score using priority system
 	riskScore, _ := risk.CalculateRiskScore(template.Info)
 
-	// Determine vulnerability ID (VID for Sirius)
-	// Priority: VulnerabilityID field → first CVE → first CWE → Template ID
-	vulnerabilityID := template.ID
-	if template.Info.VulnerabilityID != "" {
-		vulnerabilityID = template.Info.VulnerabilityID
-	} else if len(template.Info.CVE) > 0 {
-		vulnerabilityID = template.Info.CVE[0]
-	} else if len(template.Info.CWE) > 0 {
-		vulnerabilityID = template.Info.CWE[0]
-	}
+	vulnerabilityID := template.FindingID()
 
 	// Clean needs every applicable step to be clean, whatever the logic
 	clean := !matched && len(stepResults) > 0

@@ -51,6 +51,21 @@ type Template struct {
 	Checksum string `json:"-" yaml:"-"`
 }
 
+// FindingID is the ID under which Sirius stores what the template finds: the
+// VulnerabilityID field, the first CVE, the first CWE or the template ID.
+func (t *Template) FindingID() string {
+	switch {
+	case t.Info.VulnerabilityID != "":
+		return t.Info.VulnerabilityID
+	case len(t.Info.CVE) > 0:
+		return t.Info.CVE[0]
+	case len(t.Info.CWE) > 0:
+		return t.Info.CWE[0]
+	default:
+		return t.ID
+	}
+}
+
 // TemplateInfo contains metadata about the template
 type TemplateInfo struct {
 	// Name is the human-readable template name

@@ -2,7 +2,6 @@ package reporting
 
 import (
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -22,7 +21,7 @@ func fileTemplate(id string) *types.Template {
 }
 
 func stepTemplate(id, stepType string, config map[string]any) *types.Template {
-	return &types.Template{ID: id, Detection: types.DetectionConfig{Steps: []types.DetectionStep{{Type: stepType, Config: config}}}}
+	return &types.Template{ID: id, Info: types.TemplateInfo{VulnerabilityID: "CWE-1"}, Detection: types.DetectionConfig{Steps: []types.DetectionStep{{Type: stepType, Config: config}}}}
 }
 
 func resultOf(id, findingID string) *types.Result {
@@ -81,37 +80,58 @@ func TestCoverageListsOnlyCleanChecks(t *testing.T) {
 	}
 }
 
-func TestIncompleteRunHasNoCoverage(t *testing.T) {
+func TestRunThatMayNotCoverAnything(t *testing.T) {
 	for name, change := range map[string]func(run *ScanRun){
-		"partial":                  func(run *ScanRun) { run.Partial = true },
-		"cancelled":                func(run *ScanRun) { run.Cancelled = true },
-		"lost result":              func(run *ScanRun) { run.Results[1] = nil },
-		"no result":                func(run *ScanRun) { run.Results = run.Results[:1] },
-		"other result":             func(run *ScanRun) { run.Results[1] = resultOf("OTHER", "CWE-1") },
-		"no templates":             func(run *ScanRun) { run.Templates, run.Results = nil, nil },
-		"templates may be missing": func(run *ScanRun) { run.EveryTemplate = false },
-		"worker error":             func(run *ScanRun) { run.Errors = []error{errors.New("worker 0 panicked")} },
-		"template error":           func(run *ScanRun) { run.Results[1].Errors = []string{"step 0: file not found"} },
-		"step error":               func(run *ScanRun) { run.Results[1].Steps[0].Error = "file not found" },
-		"step incomplete":          func(run *ScanRun) { run.Results[1].Steps[0].Incomplete = true },
-		"match with a step error": func(run *ScanRun) {
-			run.Results[1].Matched = true
-			run.Results[1].Steps[0].Error = "file not found"
-		},
+		"partial":      func(run *ScanRun) { run.Partial = true },
+		"cancelled":    func(run *ScanRun) { run.Cancelled = true },
+		"no result":    func(run *ScanRun) { run.Results = run.Results[:1] },
+		"no templates": func(run *ScanRun) { run.Templates, run.Results = nil, nil },
 	} {
 		t.Run(name, func(t *testing.T) {
-			started := time.Now()
-			run := ScanRun{
-				Results:   []*types.Result{cleanResult("SSH-001", "CWE-250"), resultOf("SSH-002", "CWE-1")},
-				StartedAt: started, CompletedAt: started, EveryTemplate: true,
+			run := twoTemplates()
+			change(&run)
+			if got := BuildCoverage(run, "web-01", "agent:web-01"); got != nil || run.HasClean() {
+				t.Errorf("coverage = %+v, want none", got)
 			}
-			run.Templates = templatesOf(run.Results)
-			if BuildCoverage(run, "web-01", "agent:web-01") == nil {
-				t.Fatal("the complete run must have coverage")
+		})
+	}
+}
+
+// twoTemplates is a run in which SSH-001 and SSH-002, which report the same
+// finding, are both clean.
+func twoTemplates() ScanRun {
+	started := time.Now()
+	return ScanRun{
+		Templates: []*types.Template{fileTemplate("SSH-001"), fileTemplate("SSH-002")},
+		Results:   []*types.Result{cleanResult("SSH-001", "CWE-1"), cleanResult("SSH-002", "CWE-1")},
+		StartedAt: started, CompletedAt: started, EveryTemplate: true, ScanID: "scan-1",
+	}
+}
+
+// A template that failed is never clean, even if its result says so. It does not
+// stop the others, but their shared older finding stays.
+func TestFailedTemplateIsNotClean(t *testing.T) {
+	for name, change := range map[string]func(run *ScanRun){
+		"lost result":     func(run *ScanRun) { run.Results[1] = nil },
+		"other result":    func(run *ScanRun) { run.Results[1] = cleanResult("OTHER", "CWE-1") },
+		"template error":  func(run *ScanRun) { run.Results[1].Errors = []string{"step 0: file not found"} },
+		"step error":      func(run *ScanRun) { run.Results[1].Steps[0].Error = "file not found" },
+		"step incomplete": func(run *ScanRun) { run.Results[1].Steps[0].Incomplete = true },
+		"also matched":    func(run *ScanRun) { run.Results[1].Matched, run.Results[1].Errors = true, []string{"timeout"} },
+		"lost template":   func(run *ScanRun) { run.Templates[1] = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			run := twoTemplates()
+			if got := BuildCoverage(run, "web-01", "agent:web-01"); len(got.CleanChecks) != 2 || got.Legacy == nil || got.ScanID != "scan-1" {
+				t.Fatalf("coverage = %+v, want two clean checks", got)
 			}
 			change(&run)
-			if got := BuildCoverage(run, "web-01", "agent:web-01"); got != nil {
-				t.Errorf("coverage = %+v, want none", got)
+			got := BuildCoverage(run, "web-01", "agent:web-01")
+			if got == nil || len(got.CleanChecks) != 1 || got.CleanChecks[0].ID != "template:SSH-001" {
+				t.Fatalf("coverage = %+v, want only SSH-001", got)
+			}
+			if got.Legacy != nil {
+				t.Errorf("legacy = %+v, want none", got.Legacy)
 			}
 		})
 	}
@@ -134,8 +154,12 @@ func TestLegacyFindings(t *testing.T) {
 		{"other one found it", func(run *ScanRun) { run.Results[1] = matched }, true},
 		{"other one has no step here", func(run *ScanRun) { run.Results[1] = notHere }, true},
 		{"other one is not clean", func(run *ScanRun) { run.Results[1] = resultOf("B", "CWE-1") }, false},
-		{"other finding is not clean", func(run *ScanRun) { run.Results[1] = resultOf("B", "CWE-2") }, true},
+		{"other finding is not clean", func(run *ScanRun) {
+			run.Results[1] = resultOf("B", "CWE-2")
+			run.Templates[1].Info.VulnerabilityID = "CWE-2"
+		}, true},
 		{"nothing is clean", func(run *ScanRun) { run.Results = []*types.Result{notHereA, notHere} }, false},
+		{"templates may be missing", func(run *ScanRun) { run.EveryTemplate = false }, false},
 		{"version_cmd", func(run *ScanRun) { run.Templates[1] = stepTemplate("B", "version_cmd", nil) }, false},
 		{"relative path", func(run *ScanRun) {
 			run.Templates[1] = stepTemplate("B", "file_content", map[string]any{"path": "$HOME/.docker/config.json"})

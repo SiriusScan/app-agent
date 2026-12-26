@@ -252,7 +252,6 @@ func TestPartialScanSendsNoCoverage(t *testing.T) {
 		"--directory " + folder,
 		"--all --templates=SSH-001",
 		"--all --templates SSH-001",
-		"--all --scan-id=coordinated",
 	} {
 		t.Run(args, func(t *testing.T) {
 			coverage, findings := setup.scan(t, args)
@@ -271,6 +270,7 @@ func TestShouldSubmitToAPI(t *testing.T) {
 		APIClient: commands.NewAPIClientAdapter(),
 	}
 	matched, clean, silent := &types.Result{Matched: true}, &types.Result{Clean: true}, &types.Result{}
+	failed := &types.Result{Clean: true, Errors: []string{"timeout"}}
 	one, two := []*types.Template{{}}, []*types.Template{{}, {}}
 	for name, tt := range map[string]struct {
 		run  reporting.ScanRun
@@ -279,7 +279,9 @@ func TestShouldSubmitToAPI(t *testing.T) {
 		"clean":                           {reporting.ScanRun{Templates: two, Results: []*types.Result{silent, clean}, EveryTemplate: true}, true},
 		"neither":                         {reporting.ScanRun{Templates: one, Results: []*types.Result{silent}, EveryTemplate: true}, false},
 		"clean, partial":                  {reporting.ScanRun{Templates: one, Results: []*types.Result{clean}, EveryTemplate: true, Partial: true}, false},
-		"clean, templates may be missing": {reporting.ScanRun{Templates: one, Results: []*types.Result{clean}}, false},
+		"clean, another failed":           {reporting.ScanRun{Templates: two, Results: []*types.Result{failed, clean}}, true},
+		"clean, but failed":               {reporting.ScanRun{Templates: one, Results: []*types.Result{failed}}, false},
+		"clean, templates may be missing": {reporting.ScanRun{Templates: one, Results: []*types.Result{clean}}, true},
 		"matched, cancelled":              {reporting.ScanRun{Results: []*types.Result{matched, nil}, Cancelled: true}, true},
 	} {
 		if got := shouldSubmitToAPI(agent, tt.run, ""); got != tt.want {
@@ -288,17 +290,31 @@ func TestShouldSubmitToAPI(t *testing.T) {
 	}
 }
 
-// scanWithoutProof checks a scan that must not say what is clean: a safe host
-// sends nothing, and a vulnerable host still sends its finding.
-func (s *scanSetup) scanWithoutProof(t *testing.T) {
+// scanWithoutLegacy checks a scan that must not speak about older findings: it
+// may only name the templates that ran and were clean.
+func (s *scanSetup) scanWithoutLegacy(t *testing.T) {
 	t.Helper()
 	s.write(t, "PermitRootLogin no\n")
-	if submitted, err := s.execute(context.Background(), "--all"); err != nil || submitted {
-		t.Errorf("safe host: submitted = %v, error = %v, want neither", submitted, err)
+	coverage, findings := s.scan(t, "--all")
+	if len(findings) != 0 || coverage == nil || len(coverage["clean_checks"].([]any)) == 0 || coverage["legacy"] != nil {
+		t.Errorf("safe host: want clean checks without legacy, got %v and %v", findings, coverage)
 	}
 	s.write(t, "PermitRootLogin yes\n")
-	if coverage, findings := s.scan(t, "--all"); coverage != nil || len(findings) == 0 {
-		t.Errorf("vulnerable host: want findings and no coverage, got %v and %v", findings, coverage)
+	if coverage, findings := s.scan(t, "--all"); len(findings) == 0 || len(coverage["clean_checks"].([]any)) != 0 {
+		t.Errorf("vulnerable host: want findings and nothing clean, got %v and %v", findings, coverage)
+	}
+}
+
+// The agent cannot know what became of a coordinated scan, so it names it.
+func TestCoordinatedScanNamesTheScan(t *testing.T) {
+	setup := newScanSetup(t)
+	coverage, _ := setup.scan(t, "--all --scan-id=scan-1")
+	if coverage["scan_id"] != "scan-1" || len(coverage["clean_checks"].([]any)) != 1 {
+		t.Errorf("coverage = %v", coverage)
+	}
+	coverage, _ = setup.scan(t, "--all")
+	if _, named := coverage["scan_id"]; named || coverage == nil {
+		t.Errorf("standalone coverage = %v", coverage)
 	}
 }
 
@@ -311,7 +327,7 @@ func (s *scanSetup) execute(ctx context.Context, args string) (submitted bool, e
 	return logs.FilterMessage("Submitting template results to REST API").Len() > 0, err
 }
 
-func TestScanWithFailedStepSendsNoCoverage(t *testing.T) {
+func TestFailedTemplateStopsOnlyItself(t *testing.T) {
 	setup := newScanSetup(t)
 	content := strings.Replace(setup.template("SSH-002"), setup.target, setup.target+".missing", 1)
 	setup.syncManifest(t, 2, map[string]string{
@@ -319,9 +335,13 @@ func TestScanWithFailedStepSendsNoCoverage(t *testing.T) {
 		"SSH-002": fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(content))),
 	})
 	setup.sync(t, &pb.TemplateUpdate{TemplateId: "SSH-002", Content: content})
-	setup.scanWithoutProof(t)
+	setup.scanWithoutLegacy(t)
+	setup.write(t, "PermitRootLogin no\n")
+	if coverage, _ := setup.scan(t, "--all"); len(coverage["clean_checks"].([]any)) != 1 {
+		t.Errorf("want only SSH-001 to be clean, got %v", coverage)
+	}
 
-	// The same scan is complete once the file is there.
+	// Both are clean once the file is there.
 	writeFile(t, setup.target+".missing", "PermitRootLogin no\n")
 	setup.write(t, "PermitRootLogin no\n")
 	if coverage, _ := setup.scan(t, "--all"); coverage == nil || len(coverage["clean_checks"].([]any)) != 2 {
@@ -390,8 +410,8 @@ func TestCancelledBeforeSendingSendsNoCoverage(t *testing.T) {
 		CompletedAt:   time.Now(),
 		EveryTemplate: true,
 	}
-	if !run.Complete() {
-		t.Fatal("the run must be complete before it is cancelled")
+	if !run.HasClean() {
+		t.Fatal("a check must be clean before the run is cancelled")
 	}
 	submitTemplateResultsToAPI(ctx, setup.agent, run, time.Second)
 	setup.expectFindingWithoutCoverage(t)
@@ -455,7 +475,7 @@ func TestScanSendsNoCoverageWhenTemplatesMayBeMissing(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			setup := newScanSetup(t)
 			tt.change(t, setup)
-			setup.scanWithoutProof(t)
+			setup.scanWithoutLegacy(t)
 		})
 	}
 }

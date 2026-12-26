@@ -328,14 +328,10 @@ Sirius marks a finding as resolved only when the template that found it runs aga
 - `clean_unless` is for `file_content` only. If it matches any line of the file, also below `clean_before`, the step is not clean. Here an `Include` may bring in settings that the step does not read. An invalid value also means not clean. It never changes what `regex` finds.
 - `clean_regex` and `clean_before` follow `multiline`, like `regex`. In a multiline step, and for `version_cmd`, `^` and `$` mean the start and end of the whole text unless the pattern starts with `(?m)`. `clean_unless` is always tried on each line, and in a multiline step also on the whole text.
 - A template is clean when it did not match and **every** step for this system is clean, also with `logic: any`. `file_search` and `file_hash` steps are never clean.
-- Only a complete scan can resolve findings. Every other scan only adds findings, and sends no report if it found nothing. A scan is complete when all of this is true:
-  - It is a standalone run (`internal:template-scan --all`). Coordinated runs (`--scan-id`) cannot verify parent completion or cancellation, so they never send coverage.
-  - Each command returned its expected exit code (zero by default).
-  - It was not cancelled before its report was sent, and it was not limited to selected templates (`--template-id`, `--template`, `--directory`, `--templates`).
-  - Every template file loaded, and no template hides another one with the same ID.
-  - The loaded templates include every template in the server's last manifest, with the same checksums. Without a complete manifest, no scan is complete.
-  - Every template has a result, and no worker or step had an error or a timeout.
-- One failed step in **any** template therefore stops the whole scan from resolving anything. This includes a missing file (`file_content`, `file_hash`), a missing `root_path`, a missing command, a command that was killed, a shell that answers 126 or 127 without that being the `exit_code`, and a file or folder that `file_search` could not read. A missing file or command is never proof of a fix. Use `platforms` to keep a step off systems where it cannot work.
+- Each template speaks only for itself. A template that failed resolves nothing, and does not stop the others. A step fails when a file, `root_path` or command is missing, when a command is killed, times out or exits with another code than `exit_code` (or 0), and when `file_search` could not read a folder. A missing file or command is never proof of a fix.
+- A scan resolves nothing at all when it was cancelled, or limited to selected templates (`--template-id`, `--template`, `--directory`, `--templates`). It then reports only what it found.
+- A coordinated scan (`--scan-id`, which the UI uses) sends the scan ID along. The API uses the clean results only while that scan is the current one and neither cancelled nor failed.
+- Findings from before the upgrade do not name every template that reported them. They need more: every template file loaded, the loaded templates are the ones in the server's last manifest, and every template that can report the finding ran without an error and reads only fixed files.
 - Give each machine its own host ID. On Windows and macOS, and on Linux without `/etc/machine-id`, the agent cannot tell apart two machines that share a host ID, user, home folder and scan root, so a clean result from one could resolve a finding of the other.
 - Without `clean_regex`, or with an invalid one, detection works as usual and findings stay active. Match only what is certainly safe: a wrong `clean_regex` hides a real problem.
 

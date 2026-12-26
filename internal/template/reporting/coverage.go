@@ -33,6 +33,10 @@ type Coverage struct {
 	SentAt      time.Time    `json:"sent_at"`
 	CleanChecks []CleanCheck `json:"clean_checks"`
 	Legacy      *Legacy      `json:"legacy,omitempty"`
+
+	// ScanID names the coordinated scan. The API uses the coverage only if that
+	// scan was not cancelled and did not fail, which the agent cannot know.
+	ScanID string `json:"scan_id,omitempty"`
 }
 
 // Check names a check. It is also the "check" in a finding's metadata.
@@ -66,42 +70,55 @@ type CoverageAnswer struct {
 // ScanRun is one finished template scan.
 type ScanRun struct {
 	Templates   []*types.Template
-	Results     []*types.Result // in the order of Templates
-	Errors      []error         // from running the templates, also of the workers
+	Results     []*types.Result // in the order of Templates, nil if a result was lost
 	StartedAt   time.Time       // before the first template, straight from time.Now
 	CompletedAt time.Time       // after the last one
+	ScanID      string          // the coordinated scan this run belongs to, if any
 	Cancelled   bool
 	Partial     bool // only selected templates were asked for
 
 	// EveryTemplate means Templates is known to hold every template that the
 	// agent and the server have, with the server's content, and that all their
-	// files loaded.
+	// files loaded. Only findings from before the contract depend on it.
 	EveryTemplate bool
 }
 
-// Complete reports whether the run may say what is clean. It must have run every
-// template to its end: one missing template or result, one error or one timeout
-// is enough to say nothing, also about the templates that went well.
-func (r ScanRun) Complete() bool {
-	if r.Partial || r.Cancelled || !r.EveryTemplate || len(r.Errors) > 0 ||
-		len(r.Templates) == 0 || len(r.Results) != len(r.Templates) {
+// MayCover reports whether the run may say what is clean at all.
+func (r ScanRun) MayCover() bool {
+	return !r.Partial && !r.Cancelled && len(r.Templates) > 0 && len(r.Results) == len(r.Templates)
+}
+
+// Clean reports whether template i finished without any error and saw the safe
+// state. What became of the other templates does not matter.
+func (r ScanRun) Clean(i int) bool {
+	result := r.Results[i]
+	return r.answered(i) && result.Clean && !result.Matched
+}
+
+// answered reports whether template i ran to its end without any error.
+func (r ScanRun) answered(i int) bool {
+	result := r.Results[i]
+	return result != nil && r.Templates[i] != nil && result.TemplateID == r.Templates[i].ID && len(result.Errors) == 0 &&
+		!slices.ContainsFunc(result.Steps, func(step types.StepResult) bool { return step.Error != "" || step.Incomplete })
+}
+
+// HasClean reports whether the run may say of at least one template that it is clean.
+func (r ScanRun) HasClean() bool {
+	if !r.MayCover() {
 		return false
 	}
-	for i, result := range r.Results {
-		if result == nil || r.Templates[i] == nil || result.TemplateID != r.Templates[i].ID || len(result.Errors) > 0 {
-			return false
-		}
-		if slices.ContainsFunc(result.Steps, func(step types.StepResult) bool { return step.Error != "" || step.Incomplete }) {
-			return false
+	for i := range r.Results {
+		if r.Clean(i) {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 // BuildCoverage returns the coverage of a run, or nil if the run says nothing about what
 // is clean.
 func BuildCoverage(run ScanRun, hostID, checkContext string) *Coverage {
-	if !run.Complete() || !validName(checkContext) {
+	if !run.MayCover() || !validName(checkContext) {
 		return nil
 	}
 
@@ -111,9 +128,10 @@ func BuildCoverage(run ScanRun, hostID, checkContext string) *Coverage {
 		StartedAt:   run.StartedAt,
 		CompletedAt: run.CompletedAt,
 		CleanChecks: []CleanCheck{},
+		ScanID:      run.ScanID,
 	}
-	for _, result := range run.Results {
-		if !result.Clean || len(coverage.CleanChecks) == maxEntries {
+	for i, result := range run.Results {
+		if !run.Clean(i) || len(coverage.CleanChecks) == maxEntries {
 			continue
 		}
 		if check, ok := checkOf(result, checkContext); ok {
@@ -148,22 +166,26 @@ func (c *Coverage) ForSend(now time.Time) *Coverage {
 }
 
 // legacyFindings returns the finding IDs for which every template that can
-// report them is clean, found it, or has no step for this system. The run must be
-// complete.
+// report them is clean, found it, or has no step for this system. One template
+// that is missing or failed is enough to leave its finding out.
 func legacyFindings(run ScanRun) []string {
-	if os.Getenv(scanRootEnv) != "" {
+	if !run.EveryTemplate || os.Getenv(scanRootEnv) != "" {
 		return nil
 	}
 
 	clean := make(map[string]bool)
 	unknown := make(map[string]bool)
 	for i, result := range run.Results {
-		id := result.VulnerabilityID
-		if result.Clean {
+		template := run.Templates[i]
+		if template == nil {
+			return nil // it could report any finding
+		}
+		id := template.FindingID()
+		if run.Clean(i) {
 			clean[id] = true
 		}
-		answered := result.Clean || result.Matched || len(result.Steps) == 0
-		if !answered || !readsOnlyFixedFiles(run.Templates[i]) {
+		definite := run.Clean(i) || run.answered(i) && (result.Matched || len(result.Steps) == 0)
+		if !definite || !readsOnlyFixedFiles(template) {
 			unknown[id] = true
 		}
 	}

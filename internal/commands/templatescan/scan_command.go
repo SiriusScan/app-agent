@@ -118,7 +118,7 @@ func (c *ScanCommand) Execute(ctx context.Context, agentInfo commands.AgentInfo,
 		allLoaded = len(loadErrors) == 0
 		templateDir = manager.GetStoragePath()
 		for _, loadError := range loadErrors {
-			agentInfo.Logger.Warn("Not all templates can be used, so this scan resolves no findings", zap.Error(loadError))
+			agentInfo.Logger.Warn("Not all templates can be used, so this scan resolves no findings from before the upgrade", zap.Error(loadError))
 		}
 
 		if len(templates) == 0 {
@@ -155,16 +155,16 @@ func (c *ScanCommand) Execute(ctx context.Context, agentInfo commands.AgentInfo,
 		return "", err
 	}
 
-	// The local command cannot attest to the final outcome of a coordinated
-	// scan. Its parent can be cancelled without cancelling this context.
+	// The parent of a coordinated scan can be cancelled without cancelling this
+	// context, so the API checks the scan ID before it uses the coverage.
 	run := reporting.ScanRun{
 		Templates:     templates,
 		Results:       results,
-		Errors:        execErrors,
 		StartedAt:     startTime,
 		CompletedAt:   completedTime,
+		ScanID:        config.ScanID,
 		Cancelled:     ctx.Err() != nil,
-		Partial:       config.ScanID != "" || config.TemplateID != "" || config.TemplatePath != "" || config.Directory != "" || config.TemplateFilter != "",
+		Partial:       config.TemplateID != "" || config.TemplatePath != "" || config.Directory != "" || config.TemplateFilter != "",
 		EveryTemplate: allLoaded && hasServerTemplates(templateDir, templates),
 	}
 
@@ -434,14 +434,14 @@ func shouldSubmitToAPI(agentInfo commands.AgentInfo, run reporting.ScanRun, scan
 		return false
 	}
 
-	// Only submit if at least one template matched, or is clean in a complete run
+	// Only submit if at least one template matched, or is clean
 	for _, result := range run.Results {
-		if result != nil && (result.Matched || result.Clean && run.Complete()) {
+		if result != nil && result.Matched {
 			return true
 		}
 	}
 
-	return false
+	return run.HasClean()
 }
 
 // submitTemplateResultsToAPI submits template scan results to the REST API
