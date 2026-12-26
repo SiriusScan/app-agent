@@ -35,7 +35,8 @@ type AgentConfig struct {
 	ApiBaseURL           string // Base URL for the backend REST API
 	PowerShellPath       string // Optional override path for PowerShell executable
 	EnableScripting      bool   // Whether to enable PowerShell scripting
-	AuthToken            string // Persisted authentication token for gRPC auth
+	AuthToken            string // Authentication token for gRPC as found at startup
+	AuthTokenFromEnv     bool   // AuthToken came from AGENT_AUTH_TOKEN, not from TokenFilePath
 	EnrollmentCredential string // First connection credential; never logged
 	TokenFilePath        string // File path where the auth token is stored
 }
@@ -184,10 +185,12 @@ func LoadAgentConfig() *AgentConfig {
 		}
 	}
 
-	// Load persisted auth token from file (if it exists).
+	// AGENT_AUTH_TOKEN takes precedence over the token file.
 	authToken := os.Getenv("AGENT_AUTH_TOKEN")
-	if authToken == "" {
-		authToken = loadTokenFromFile(tokenFilePath)
+	authTokenFromEnv := authToken != ""
+	if !authTokenFromEnv {
+		// An unreadable file is reported by the agent, which has a logger.
+		authToken, _ = ReadTokenFile(tokenFilePath)
 	}
 
 	return &AgentConfig{
@@ -201,26 +204,8 @@ func LoadAgentConfig() *AgentConfig {
 		PowerShellPath:       psPath,
 		EnableScripting:      enableScripting,
 		AuthToken:            authToken,
+		AuthTokenFromEnv:     authTokenFromEnv,
 		EnrollmentCredential: os.Getenv("AGENT_ENROLLMENT_CREDENTIAL"),
 		TokenFilePath:        tokenFilePath,
 	}
-}
-
-// loadTokenFromFile reads a token from disk, returning "" on any error.
-func loadTokenFromFile(path string) string {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(data))
-}
-
-// SaveAuthToken persists the auth token to the configured file.
-func (c *AgentConfig) SaveAuthToken(token string) error {
-	c.AuthToken = token
-	dir := filepath.Dir(c.TokenFilePath)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return fmt.Errorf("create token dir: %w", err)
-	}
-	return os.WriteFile(c.TokenFilePath, []byte(token+"\n"), 0600)
 }

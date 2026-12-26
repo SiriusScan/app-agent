@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -17,8 +18,8 @@ import (
 	pb "github.com/SiriusScan/app-agent/proto/hello"
 )
 
-// StreamSendFunc is a function that sends an AgentMessage on the gRPC stream.
-// This allows the sync manager to use the agent's mutex-protected send.
+// StreamSendFunc sends an AgentMessage on the current gRPC stream. It must be
+// safe for concurrent use.
 type StreamSendFunc func(msg *pb.AgentMessage) error
 
 // AgentSyncManager manages template synchronization for agents
@@ -28,10 +29,8 @@ type AgentSyncManager struct {
 	serverURL string
 	agentID   string
 
-	// gRPC stream for communication with server
-	grpcStream pb.HelloService_ConnectStreamClient
-	// streamSendFunc is a mutex-protected send function provided by the agent.
-	// When set, it is used instead of grpcStream.Send() to avoid data races.
+	// streamSendFunc belongs to the current session; nil while disconnected.
+	streamMu       sync.Mutex
 	streamSendFunc StreamSendFunc
 }
 
@@ -86,29 +85,12 @@ func NewAgentSyncManager(logger *zap.Logger, serverURL string, agentID string) (
 	}, nil
 }
 
-// SetGRPCStream sets the gRPC stream reference for communication with server
-func (asm *AgentSyncManager) SetGRPCStream(stream pb.HelloService_ConnectStreamClient) {
-	asm.grpcStream = stream
-	asm.logger.Info("gRPC stream reference set for template sync manager")
-}
-
-// SetStreamSendFunc sets a mutex-protected send function for the gRPC stream.
-// When set, this is used instead of grpcStream.Send() to avoid concurrent send races.
+// SetStreamSendFunc sets the send function of the current session. Pass nil when
+// the session ends.
 func (asm *AgentSyncManager) SetStreamSendFunc(fn StreamSendFunc) {
+	asm.streamMu.Lock()
+	defer asm.streamMu.Unlock()
 	asm.streamSendFunc = fn
-	asm.logger.Info("Stream send function set for template sync manager")
-}
-
-// sendMessage sends an AgentMessage using the thread-safe send function if available,
-// falling back to the raw stream Send() otherwise.
-func (asm *AgentSyncManager) sendMessage(msg *pb.AgentMessage) error {
-	if asm.streamSendFunc != nil {
-		return asm.streamSendFunc(msg)
-	}
-	if asm.grpcStream == nil {
-		return fmt.Errorf("gRPC stream not set; cannot send message")
-	}
-	return asm.grpcStream.Send(msg)
 }
 
 // SyncFromServer sends a template sync request to the server via gRPC stream
@@ -116,8 +98,11 @@ func (asm *AgentSyncManager) SyncFromServer(ctx context.Context) error {
 	asm.logger.Info("Starting template sync from server via gRPC",
 		zap.String("server_url", asm.serverURL))
 
-	if asm.grpcStream == nil && asm.streamSendFunc == nil {
-		return fmt.Errorf("gRPC stream not set; cannot sync templates")
+	asm.streamMu.Lock()
+	send := asm.streamSendFunc
+	asm.streamMu.Unlock()
+	if send == nil {
+		return fmt.Errorf("not connected to the server; cannot sync templates")
 	}
 
 	// Load local manifest to get last sync time
@@ -137,7 +122,6 @@ func (asm *AgentSyncManager) SyncFromServer(ctx context.Context) error {
 		LastSync: localManifest.LastSync.Unix(),
 	}
 
-	// Send sync request via gRPC stream (uses mutex-protected send if available)
 	msg := &pb.AgentMessage{
 		AgentId: asm.agentID,
 		Type:    pb.MessageType_TEMPLATE_SYNC_REQUEST,
@@ -146,7 +130,7 @@ func (asm *AgentSyncManager) SyncFromServer(ctx context.Context) error {
 		},
 	}
 
-	if err := asm.sendMessage(msg); err != nil {
+	if err := send(msg); err != nil {
 		return fmt.Errorf("failed to send template sync request: %w", err)
 	}
 

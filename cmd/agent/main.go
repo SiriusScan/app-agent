@@ -30,37 +30,13 @@ func main() {
 
 	siriusbootstrap.LoadCompatibilityRuntime()
 
-	// Create a context with cancellation
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	// A second signal ends the process at once.
+	context.AfterFunc(ctx, stop)
 
-	runner := connector.NewRunner(cfg, logger)
-	if err := runner.Start(ctx); err != nil {
-		logger.Fatal("Failed to connect agent", zap.Error(err))
+	if err := connector.NewRunner(cfg, logger).Run(ctx); err != nil {
+		logger.Fatal("Agent cannot start", zap.Error(err))
 	}
-	defer runner.Stop()
-
-	// Handle termination signals
-	signalChan := make(chan os.Signal, 1)
-	signal.Notify(signalChan, os.Interrupt, syscall.SIGTERM)
-
-	// Run in a goroutine so we can handle termination signals
-	errChan := make(chan error, 1)
-	go func() {
-		logger.Info("Starting to listen for commands from server")
-		errChan <- <-runner.Errors()
-	}()
-
-	// Wait for either an error or a termination signal
-	select {
-	case err := <-errChan:
-		if err != nil {
-			logger.Error("Error waiting for commands", zap.Error(err))
-		}
-	case sig := <-signalChan:
-		logger.Info("Received signal, shutting down", zap.String("signal", sig.String()))
-		cancel() // Cancel the context to stop waiting for commands
-	}
-
-	logger.Info("Agent shutting down")
+	logger.Info("Agent stopped")
 }
