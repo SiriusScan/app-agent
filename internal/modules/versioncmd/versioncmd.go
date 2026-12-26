@@ -83,9 +83,11 @@ func (m *CommandVersionModule) Execute(ctx context.Context, config modules.StepC
 		}
 	}
 
-	// A shell answers 126 or 127 when it cannot run or find a command.
-	notRun := (exitCode == 126 || exitCode == 127) && (expectedExitCode == nil || exitCode != *expectedExitCode)
-	incomplete := stopped || !exited || notRun
+	wantExitCode := 0
+	if expectedExitCode != nil {
+		wantExitCode = *expectedExitCode
+	}
+	incomplete := stopped || !exited || exitCode != wantExitCode
 
 	// Verify exit code if specified
 	if expectedExitCode != nil && exitCode != *expectedExitCode {
@@ -158,10 +160,6 @@ func (m *CommandVersionModule) Execute(ctx context.Context, config modules.StepC
 		return result, nil
 	}
 
-	wantExitCode := 0
-	if expectedExitCode != nil {
-		wantExitCode = *expectedExitCode
-	}
 	// Without an absolute path, PATH or the working directory picks the program,
 	// and the check's context names neither.
 	result.Clean = filepath.IsAbs(cmdName) && !incomplete && exitCode == wantExitCode && stderrBuf.Len() == 0 && isClean(config, stdout)

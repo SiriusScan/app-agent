@@ -329,6 +329,8 @@ Sirius marks a finding as resolved only when the template that found it runs aga
 - `clean_regex` and `clean_before` follow `multiline`, like `regex`. In a multiline step, and for `version_cmd`, `^` and `$` mean the start and end of the whole text unless the pattern starts with `(?m)`. `clean_unless` is always tried on each line, and in a multiline step also on the whole text.
 - A template is clean when it did not match and **every** step for this system is clean, also with `logic: any`. `file_search` and `file_hash` steps are never clean.
 - Only a complete scan can resolve findings. Every other scan only adds findings, and sends no report if it found nothing. A scan is complete when all of this is true:
+  - It is a standalone run (`internal:template-scan --all`). Coordinated runs (`--scan-id`) cannot verify parent completion or cancellation, so they never send coverage.
+  - Each command returned its expected exit code (zero by default).
   - It was not cancelled before its report was sent, and it was not limited to selected templates (`--template-id`, `--template`, `--directory`, `--templates`).
   - Every template file loaded, and no template hides another one with the same ID.
   - The loaded templates include every template in the server's last manifest, with the same checksums. Without a complete manifest, no scan is complete.

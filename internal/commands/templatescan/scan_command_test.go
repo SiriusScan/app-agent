@@ -252,6 +252,7 @@ func TestPartialScanSendsNoCoverage(t *testing.T) {
 		"--directory " + folder,
 		"--all --templates=SSH-001",
 		"--all --templates SSH-001",
+		"--all --scan-id=coordinated",
 	} {
 		t.Run(args, func(t *testing.T) {
 			coverage, findings := setup.scan(t, args)

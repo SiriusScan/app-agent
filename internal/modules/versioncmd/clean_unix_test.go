@@ -55,7 +55,8 @@ func TestCommandThatDidNotRunIsIncomplete(t *testing.T) {
 		incomplete bool
 	}{
 		{"echo SAFE", modules.StepConfig{}, false, false},
-		{"echo SAFE; exit 1", modules.StepConfig{}, false, false},
+		{"echo SAFE; exit 1", modules.StepConfig{}, false, true},
+		{"echo SAFE", modules.StepConfig{"exit_code": 1}, false, true},
 		{"/missing/program", modules.StepConfig{}, false, true},
 		{"/missing/program", modules.StepConfig{"exit_code": 0}, false, true},
 		{"echo SAFE; exit 127", modules.StepConfig{"exit_code": 127}, false, false},

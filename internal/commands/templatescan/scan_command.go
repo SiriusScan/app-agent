@@ -155,7 +155,8 @@ func (c *ScanCommand) Execute(ctx context.Context, agentInfo commands.AgentInfo,
 		return "", err
 	}
 
-	// The server may have sent a new manifest or cancelled the scan until now.
+	// The local command cannot attest to the final outcome of a coordinated
+	// scan. Its parent can be cancelled without cancelling this context.
 	run := reporting.ScanRun{
 		Templates:     templates,
 		Results:       results,
@@ -163,7 +164,7 @@ func (c *ScanCommand) Execute(ctx context.Context, agentInfo commands.AgentInfo,
 		StartedAt:     startTime,
 		CompletedAt:   completedTime,
 		Cancelled:     ctx.Err() != nil,
-		Partial:       config.TemplateID != "" || config.TemplatePath != "" || config.Directory != "" || config.TemplateFilter != "",
+		Partial:       config.ScanID != "" || config.TemplateID != "" || config.TemplatePath != "" || config.Directory != "" || config.TemplateFilter != "",
 		EveryTemplate: allLoaded && hasServerTemplates(templateDir, templates),
 	}
 
