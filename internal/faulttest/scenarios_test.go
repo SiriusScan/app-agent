@@ -352,6 +352,8 @@ func TestRejectedToken(t *testing.T) {
 	a.address = fmt.Sprintf("127.0.0.1:%d", port)
 	a.start()
 	a.waitConnected(30 * time.Second)
+	// The server lists the agent before the agent has saved the token.
+	eventually(5*time.Second, func() bool { return a.token() != "" })
 	token := a.token()
 	if token == "" {
 		l.fatalf("the agent did not save a token")
@@ -429,7 +431,7 @@ func TestRejectedToken(t *testing.T) {
 		a.start()
 	}
 	a.waitConnected(rejectedRetryLimit)
-	if renewed := a.token(); renewed == "" || renewed == token {
+	if !eventually(5*time.Second, func() bool { renewed := a.token(); return renewed != "" && renewed != token }) {
 		l.errorf("the agent did not save a new token")
 	}
 	l.mustRunCommand(a)

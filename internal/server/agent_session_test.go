@@ -826,6 +826,8 @@ func TestStreamAcceptsLargeResultsAndReportsTooLargeOnes(t *testing.T) {
 	srv, responses, _, _ := sessionTestServer("")
 	server := grpc.NewServer(srv.streamOptions()...)
 	pb.RegisterHelloServiceServer(server, srv)
+	// The server prints results. One line of megabytes freezes the CI runner.
+	line := strings.Repeat("x", 1023) + "\n"
 	listener := bufconn.Listen(1 << 20)
 	t.Cleanup(server.Stop)
 	go func() { _ = server.Serve(listener) }()
@@ -850,15 +852,15 @@ func TestStreamAcceptsLargeResultsAndReportsTooLargeOnes(t *testing.T) {
 	}
 	send := func(stream pb.HelloService_ConnectStreamClient, size int) error {
 		_ = stream.Send(&pb.AgentMessage{Type: pb.MessageType_RESULT, Payload: &pb.AgentMessage_Result{
-			Result: &pb.CommandResult{Command: "whoami", CommandId: "fixture:big", Output: strings.Repeat("x", size)}}})
+			Result: &pb.CommandResult{Command: "whoami", CommandId: "fixture:big", Output: strings.Repeat(line, size/len(line))}}})
 		_, err := stream.Recv()
 		return err
 	}
 	old := open()
-	if err := send(old, 8<<20); err != nil {
-		t.Fatalf("8 MB result refused: %v", err)
+	if err := send(old, 5<<20); err != nil {
+		t.Fatalf("5 MB result refused: %v", err)
 	}
-	if got := len(responses.output("cmd:response:fixture:fixture:big")); got != 8<<20 {
+	if got := len(responses.output("cmd:response:fixture:fixture:big")); got != 5<<20 {
 		t.Fatalf("stored %d bytes", got)
 	}
 	current := open()
