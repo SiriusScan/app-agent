@@ -12,6 +12,10 @@ agent, or when the agent is already in the scan's `dispatched_agents` roster and
 has no final status. The second rule covers agents that finish a scan after the
 server restarted.
 
+When only DNS can match an agent to a scan target, its hostname and ID are looked up
+once, before the compare-and-set, with 1 second for both. A lookup that fails or
+takes too long does not lose the result. Scans without targets need no lookup.
+
 Terminal or cancelling scans, disabled/terminal agent sub-scans, and already
 terminal agent outcomes cannot be overwritten by late callbacks. Enabled
 sub-scans must all finish before the overall scan finishes. Failure takes

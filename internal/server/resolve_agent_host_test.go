@@ -1,10 +1,15 @@
 package server
 
 import (
+	"context"
+	"errors"
+	"slices"
 	"testing"
+	"time"
 
-	"go.uber.org/zap"
+	pb "github.com/SiriusScan/app-agent/proto/hello"
 	goapistore "github.com/SiriusScan/go-api/sirius/store"
+	"go.uber.org/zap"
 )
 
 func TestIsConcreteHostIP(t *testing.T) {
@@ -41,7 +46,7 @@ func TestResolveAgentHostIP_CIDRTargetMatchesPrimary(t *testing.T) {
 		Targets: []string{"10.0.0.0/24"},
 		Hosts:   []goapistore.HostEntry{},
 	}
-	ip := s.resolveAgentHostIP("agent-1", "", "10.0.0.5", sr)
+	ip := s.resolveAgentHostIP("agent-1", "", "10.0.0.5", nil, sr)
 	if ip != "10.0.0.5" {
 		t.Fatalf("got %q want 10.0.0.5", ip)
 	}
@@ -53,7 +58,7 @@ func TestResolveAgentHostIP_DoesNotReturnCIDRString(t *testing.T) {
 		Targets: []string{"10.0.0.0/24"},
 		Hosts:   []goapistore.HostEntry{},
 	}
-	ip := s.resolveAgentHostIP("not-a-hostname", "", "", sr)
+	ip := s.resolveAgentHostIP("not-a-hostname", "", "", nil, sr)
 	if ip != "" {
 		t.Fatalf("expected empty host key when nothing can be resolved, got %q (must not be CIDR)", ip)
 	}
@@ -70,7 +75,7 @@ func TestResolveAgentHostIP_MergesOntoDiscoveredHost(t *testing.T) {
 			{ID: "10.0.0.7", IP: "10.0.0.7", Hostname: "h1", Sources: []string{"network"}},
 		},
 	}
-	ip := s.resolveAgentHostIP("agent-1", "", "", sr)
+	ip := s.resolveAgentHostIP("agent-1", "", "", nil, sr)
 	if ip != "10.0.0.7" {
 		t.Fatalf("got %q want first unclaimed discovered host 10.0.0.7", ip)
 	}
@@ -90,5 +95,73 @@ func TestAppendAgentVulnerabilitiesDeduped(t *testing.T) {
 	}
 	if len(out) != 2 {
 		t.Fatalf("len %d want 2", len(out))
+	}
+}
+
+// mergeWithLookup merges a result of agent "web-01" on host "web-01.example.test".
+func mergeWithLookup(t *testing.T, state *fakeScanStateStore, lookup func(context.Context, string) ([]string, error)) (*agentScanMerge, []string) {
+	t.Helper()
+	var names []string
+	s := &Server{logger: zap.NewNop(), lookupHost: func(ctx context.Context, name string) ([]string, error) {
+		names = append(names, name)
+		return lookup(ctx, name)
+	}}
+	merged, err := s.mergeAgentScanState(t.Context(), state, "web-01", "scan-a", &pb.CommandResult{},
+		"web-01.example.test", "", nil, true)
+	if err != nil || merged == nil {
+		t.Fatalf("result not merged: %v", err)
+	}
+	return merged, names
+}
+
+func TestHostLookupRunsOnceBeforeTheUpdate(t *testing.T) {
+	state := &fakeScanStateStore{values: map[string]string{"currentScan": testScan(t, "running", "web-01")}}
+	conflicts := 0
+	state.beforeCAS = func(f *fakeScanStateStore, key string) {
+		if conflicts++; conflicts <= 3 {
+			scan := decodeTestScan(t, f.values[key])
+			scan.HostsCompleted++
+			f.values[key] = encodeTestScan(t, scan)
+		}
+	}
+	merged, names := mergeWithLookup(t, state, func(_ context.Context, name string) ([]string, error) {
+		if name == "web-01" {
+			return []string{"192.0.2.9"}, nil
+		}
+		return nil, errors.New("no such host")
+	})
+	if merged.hostIP != "192.0.2.9" || conflicts != 4 {
+		t.Fatalf("host %q after %d attempts", merged.hostIP, conflicts)
+	}
+	if !slices.Equal(names, []string{"web-01.example.test", "web-01"}) {
+		t.Fatalf("looked up %v, want each name once", names)
+	}
+}
+
+func TestHostLookupIsSkippedWithoutTargets(t *testing.T) {
+	scan := decodeTestScan(t, testScan(t, "running", "web-01"))
+	scan.Targets = nil
+	state := &fakeScanStateStore{values: map[string]string{"currentScan": encodeTestScan(t, scan)}}
+	if _, names := mergeWithLookup(t, state, func(context.Context, string) ([]string, error) { return nil, nil }); len(names) != 0 {
+		t.Fatalf("looked up %v for a scan without targets", names)
+	}
+}
+
+func TestBlockedHostLookupDoesNotLoseTheResult(t *testing.T) {
+	state := &fakeScanStateStore{values: map[string]string{"currentScan": testScan(t, "completed", "web-01")}}
+	start := time.Now()
+	mergeWithLookup(t, state, func(ctx context.Context, _ string) ([]string, error) {
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+			t.Error("lookup has no time limit")
+		}
+		return nil, ctx.Err()
+	})
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("lookups took %v, want about 1 second for both names", elapsed)
+	}
+	if scan := decodeTestScan(t, state.value("currentScan")); scan.Status != "completed" {
+		t.Fatalf("scan %s", scan.Status)
 	}
 }

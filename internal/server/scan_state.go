@@ -243,6 +243,10 @@ func (s *Server) mergeAgentScanState(ctx context.Context, kv scanStateStore, age
 	if result == nil || agentID == "" || scanID == "" {
 		return nil, fmt.Errorf("result, agent ID, and scan ID are required")
 	}
+	addresses, err := s.agentAddresses(ctx, kv, agentID, scanID, hostname, primaryIP)
+	if err != nil {
+		return nil, err
+	}
 	var merged *agentScanMerge
 	changed, err := updateScanState(ctx, kv, "currentScan", false, func(raw string, _ bool) (string, bool, error) {
 		merged = nil
@@ -273,7 +277,7 @@ func (s *Server) mergeAgentScanState(ctx context.Context, kv scanStateStore, age
 				return "", false, nil // Duplicate or late callback: first terminal result wins.
 			}
 		}
-		hostIP := s.resolveAgentHostIP(agentID, hostname, primaryIP, scan)
+		hostIP := s.resolveAgentHostIP(agentID, hostname, primaryIP, addresses, scan)
 		now := time.Now().UTC().Format(time.RFC3339)
 		meta.DispatchedAgents = appendUniqueString(meta.DispatchedAgents, agentID)
 		entry := AgentStatusEntry{AgentID: agentID, CompletedAt: now, Status: "completed"}

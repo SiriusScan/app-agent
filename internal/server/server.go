@@ -143,6 +143,7 @@ type Server struct {
 	// Optional overrides for tests; zero values use Valkey and the documented limits.
 	scanState         scanStateStore
 	writeAgentList    func(ctx context.Context, agentsJSON string) error
+	lookupHost        func(ctx context.Context, host string) ([]string, error)
 	resultRetryWindow time.Duration
 	resultRetryDelay  time.Duration
 
@@ -1374,6 +1375,78 @@ func buildAgentClaimedIPs(scanResult *goapistore.ScanResult) map[string]bool {
 	return claimedIPs
 }
 
+// knownAgentHostIP applies the strategies of resolveAgentHostIP that come before
+// DNS, and says what matched.
+func knownAgentHostIP(agentID, agentHostname, agentPrimaryIP string, scanResult *goapistore.ScanResult) (string, string) {
+	// Strategy 1: Primary IP vs targets (supports CIDR targets)
+	if isConcreteHostIP(agentPrimaryIP) {
+		for _, target := range scanResult.Targets {
+			if primaryIPMatchesTarget(agentPrimaryIP, target) {
+				return agentPrimaryIP, "primary IP"
+			}
+		}
+	}
+	// Strategy 2: Hostname against existing host entries (require concrete IP)
+	if agentHostname != "" {
+		for _, h := range scanResult.Hosts {
+			if isConcreteHostIP(h.IP) && h.Hostname == agentHostname {
+				return h.IP, "hostname"
+			}
+		}
+	}
+	// Strategy 3: Agent ID as concrete IP matching a target
+	if isConcreteHostIP(agentID) {
+		for _, target := range scanResult.Targets {
+			if primaryIPMatchesTarget(agentID, target) {
+				return agentID, "agent ID"
+			}
+		}
+	}
+	return "", ""
+}
+
+// hostLookupTimeout bounds all DNS lookups for one result.
+const hostLookupTimeout = time.Second
+
+// agentAddresses resolves the agent's names when only DNS can match it to a scan
+// target. It must run before the scan is updated: a slow lookup between read and
+// write would make the update lose to other writers.
+func (s *Server) agentAddresses(ctx context.Context, kv scanStateStore, agentID, scanID, agentHostname, agentPrimaryIP string) ([]string, error) {
+	raw, exists, err := kv.Get(ctx, "currentScan")
+	if err != nil {
+		return nil, fmt.Errorf("read currentScan: %w: %w", errScanStoreUnavailable, err)
+	}
+	if !exists {
+		return nil, nil
+	}
+	_, scan, err := decodeCurrentScan(raw)
+	if err != nil {
+		return nil, err
+	}
+	if scan.ID != scanID || terminalScanStatus(scan.Status) || len(scan.Targets) == 0 {
+		return nil, nil
+	}
+	if ip, _ := knownAgentHostIP(agentID, agentHostname, agentPrimaryIP, scan); ip != "" {
+		return nil, nil
+	}
+
+	lookup := s.lookupHost
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupHost
+	}
+	ctx, cancel := context.WithTimeout(ctx, hostLookupTimeout)
+	defer cancel()
+	var addresses []string
+	if agentHostname != "" {
+		addresses, _ = lookup(ctx, agentHostname)
+	}
+	if agentID != agentHostname && !isConcreteHostIP(agentID) {
+		more, _ := lookup(ctx, agentID)
+		addresses = append(addresses, more...)
+	}
+	return addresses, nil
+}
+
 // resolveAgentHostIP determines the correct target IP for an agent that reported scan results.
 // It never returns CIDR/range strings — only a concrete IP or empty string if unresolved.
 // Priority order:
@@ -1385,78 +1458,28 @@ func buildAgentClaimedIPs(scanResult *goapistore.ScanResult) map[string]bool {
 //  7. First concrete single-IP scan target not yet claimed
 //  8. Primary IP if concrete (last resort)
 //  9. Empty string — caller must not create a fake host row
-func (s *Server) resolveAgentHostIP(agentID, agentHostname, agentPrimaryIP string, scanResult *goapistore.ScanResult) string {
+//
+// Strategies 4 and 5 use addresses, which agentAddresses looked up before.
+func (s *Server) resolveAgentHostIP(agentID, agentHostname, agentPrimaryIP string, addresses []string, scanResult *goapistore.ScanResult) string {
 	claimedIPs := buildAgentClaimedIPs(scanResult)
 
-	// Strategy 1: Primary IP vs targets (supports CIDR targets)
-	if agentPrimaryIP != "" && isConcreteHostIP(agentPrimaryIP) {
-		for _, target := range scanResult.Targets {
-			if primaryIPMatchesTarget(agentPrimaryIP, target) {
-				s.logger.Info("Matched agent primary IP to scan target",
-					zap.String("agent_id", agentID),
-					zap.String("primary_ip", agentPrimaryIP),
-					zap.String("target", target))
-				return agentPrimaryIP
-			}
-		}
+	if ip, match := knownAgentHostIP(agentID, agentHostname, agentPrimaryIP, scanResult); ip != "" {
+		s.logger.Info("Matched agent to scan by "+match,
+			zap.String("agent_id", agentID),
+			zap.String("hostname", agentHostname),
+			zap.String("host_ip", ip))
+		return ip
 	}
 
-	// Strategy 2: Hostname against existing host entries (require concrete IP)
-	if agentHostname != "" {
-		for _, h := range scanResult.Hosts {
-			if !isConcreteHostIP(h.IP) {
-				continue
-			}
-			if h.Hostname != "" && h.Hostname == agentHostname {
-				s.logger.Info("Matched agent to existing host by hostname",
+	// Strategies 4 and 5: resolved addresses of hostname and agent ID
+	for _, ip := range addresses {
+		for _, target := range scanResult.Targets {
+			if agentIPMatchesTarget(ip, target) {
+				s.logger.Info("Resolved agent name to target IP via DNS",
 					zap.String("agent_id", agentID),
 					zap.String("hostname", agentHostname),
-					zap.String("matched_ip", h.IP))
-				return h.IP
-			}
-		}
-	}
-
-	// Strategy 3: Agent ID as concrete IP matching a target
-	if isConcreteHostIP(agentID) {
-		for _, target := range scanResult.Targets {
-			if primaryIPMatchesTarget(agentID, target) {
-				s.logger.Info("Agent ID matches a scan target as concrete IP",
-					zap.String("agent_id", agentID))
-				return agentID
-			}
-		}
-	}
-
-	// Strategy 4: DNS-resolve agentHostname and match against targets
-	if agentHostname != "" {
-		if ips, err := net.LookupHost(agentHostname); err == nil {
-			for _, ip := range ips {
-				for _, target := range scanResult.Targets {
-					if agentIPMatchesTarget(ip, target) {
-						s.logger.Info("Resolved agent hostname to target IP via DNS",
-							zap.String("agent_id", agentID),
-							zap.String("hostname", agentHostname),
-							zap.String("resolved_ip", ip))
-						return ip
-					}
-				}
-			}
-		}
-	}
-
-	// Strategy 5: DNS-resolve agentID if it differs from hostname
-	if agentID != agentHostname && agentID != "" && !isConcreteHostIP(agentID) {
-		if ips, err := net.LookupHost(agentID); err == nil {
-			for _, ip := range ips {
-				for _, target := range scanResult.Targets {
-					if agentIPMatchesTarget(ip, target) {
-						s.logger.Info("Resolved agent ID to target IP via DNS",
-							zap.String("agent_id", agentID),
-							zap.String("resolved_ip", ip))
-						return ip
-					}
-				}
+					zap.String("resolved_ip", ip))
+				return ip
 			}
 		}
 	}
