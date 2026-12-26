@@ -17,8 +17,15 @@ import (
 const (
 	// maxPendingCommands bounds the commands one connection may leave unanswered.
 	maxPendingCommands = 1024
-	// maxResultsInProgress bounds the results of one connection that are being stored.
-	maxResultsInProgress = 32
+	// Results being saved. At a limit the server stops reading from the
+	// connection until there is room, so one more message waits in memory.
+	maxResultsInProgress = 32                      // per connection
+	maxResultBytes       = 2 * maxAgentMessageSize // per connection
+	maxServerResultBytes = 8 * maxAgentMessageSize // all connections
+	// maxFirstMessages bounds the connections whose first message is being read.
+	// Nothing is known about their senders yet.
+	maxFirstMessages           = 32
+	defaultFirstMessageTimeout = 10 * time.Second
 	// maxReportedScans bounds the scan IDs taken from one heartbeat.
 	maxReportedScans = 64
 	maxScanIDLength  = 256
@@ -46,6 +53,55 @@ func (e *streamError) Error() string {
 func (e *streamError) Unwrap() error              { return e.cause }
 func (e *streamError) GRPCStatus() *status.Status { return status.New(e.code, e.reason) }
 
+// resultBudget counts results that are being saved.
+type resultBudget struct {
+	mu             sync.Mutex
+	results, bytes int
+	freed          chan struct{} // closed when a waiting caller should try again
+}
+
+// wait takes room for a result. It returns false when stop or stopping ends first.
+func (b *resultBudget) wait(size, maxResults, maxBytes int, stop, stopping <-chan struct{}) bool {
+	for {
+		b.mu.Lock()
+		if b.results < maxResults && b.bytes+size <= maxBytes {
+			b.results++
+			b.bytes += size
+			b.mu.Unlock()
+			return true
+		}
+		if b.freed == nil {
+			b.freed = make(chan struct{})
+		}
+		freed := b.freed
+		b.mu.Unlock()
+		select {
+		case <-freed:
+		case <-stop:
+			return false
+		case <-stopping:
+			return false
+		}
+	}
+}
+
+func (b *resultBudget) release(size int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.results--
+	b.bytes -= size
+	if b.freed != nil {
+		close(b.freed)
+		b.freed = nil
+	}
+}
+
+func (b *resultBudget) inUse() (results, bytes int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.results, b.bytes
+}
+
 // pendingCommand is a command sent on one connection that has no result yet.
 type pendingCommand struct {
 	id      string
@@ -63,10 +119,10 @@ type agentConn struct {
 	sendSlot chan struct{}
 	ctx      context.Context
 	end      context.CancelCauseFunc
+	saving   resultBudget
 
 	mu      sync.Mutex
 	pending []*pendingCommand // in the order they were sent
-	results int
 	// Agents that send an instance ID keep a result until it is acknowledged
 	// and deliver it again after they reconnect.
 	redelivers    bool
@@ -133,22 +189,6 @@ func (c *agentConn) take(result *pb.CommandResult) *pendingCommand {
 		}
 	}
 	return nil
-}
-
-func (c *agentConn) beginResult() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.results >= maxResultsInProgress {
-		return false
-	}
-	c.results++
-	return true
-}
-
-func (c *agentConn) endResult() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.results--
 }
 
 func (c *agentConn) noteHeartbeat(heartbeat *pb.HeartbeatMessage) {

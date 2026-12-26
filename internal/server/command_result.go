@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/SiriusScan/app-agent/internal/command"
 	pb "github.com/SiriusScan/app-agent/proto/hello"
@@ -33,18 +35,13 @@ type receivedResult struct {
 }
 
 // handleCommandResult hands a result to a background worker, so heartbeats keep
-// flowing while Valkey is slow or unavailable.
+// flowing while Valkey is slow or unavailable. When too much is being saved it
+// waits, and the agent's next messages wait too.
 func (s *Server) handleCommandResult(agentID string, result *pb.CommandResult, conn *agentConn) {
 	if result == nil {
 		s.logger.Warn("Received empty command result", zap.String("agent_id", agentID))
 		return
 	}
-	if !conn.beginResult() {
-		// The agent delivers unacknowledged results again after it reconnects.
-		conn.end(&streamError{code: codes.Unavailable, reason: "the server cannot store results fast enough, reconnect later"})
-		return
-	}
-
 	sent := conn.take(result)
 	received := receivedResult{agentID: agentID, result: result}
 	commandID, commandText := result.CommandId, result.Command
@@ -69,14 +66,28 @@ func (s *Server) handleCommandResult(agentID string, result *pb.CommandResult, c
 		release = s.holdScan(agentID, received.scanID)
 	}
 
+	size := proto.Size(result)
+	if !conn.saving.wait(size, maxResultsInProgress, maxResultBytes, conn.ctx.Done(), s.stopping()) {
+		release()
+		return
+	}
+	if !s.savingResults.wait(size, math.MaxInt, maxServerResultBytes, conn.ctx.Done(), s.stopping()) {
+		conn.saving.release(size)
+		release()
+		return
+	}
 	started := s.goBackground(func() {
-		defer conn.endResult()
+		defer conn.saving.release(size)
 		defer release()
-		s.finishResult(received, conn)
+		err := s.saveResult(received)
+		// An agent that does not read its acknowledgment must not hold up others.
+		s.savingResults.release(size)
+		s.finishResult(received, conn, err)
 	})
 	if !started {
+		s.savingResults.release(size)
+		conn.saving.release(size)
 		release()
-		conn.endResult()
 	}
 }
 
@@ -94,8 +105,7 @@ func commandResponse(commandID, agentID, commandText string, result *pb.CommandR
 }
 
 // finishResult acknowledges a result once it is saved or definitely refused.
-func (s *Server) finishResult(received receivedResult, conn *agentConn) {
-	err := s.saveResult(received)
+func (s *Server) finishResult(received receivedResult, conn *agentConn, err error) {
 	if received.scanID != "" {
 		conn.finishScan(received.scanID)
 	}

@@ -119,6 +119,9 @@ type Server struct {
 	scanDispatches []scanDispatch
 	savingScans    map[agentScanKey]int
 
+	savingResults resultBudget // results of all connections
+	firstMessages atomic.Int32 // connections whose first message is being read
+
 	// Work that Stop waits for
 	backgroundMutex  sync.Mutex
 	backgroundClosed bool
@@ -146,6 +149,7 @@ type Server struct {
 	lookupHost        func(ctx context.Context, host string) ([]string, error)
 	resultRetryWindow time.Duration
 	resultRetryDelay  time.Duration
+	firstMessageLimit time.Duration
 
 	// Template management
 	templateManager       *ServerTemplateManager
@@ -313,14 +317,53 @@ func (s *Server) Ping(ctx context.Context, req *pb.PingRequest) (*pb.PingRespons
 	return &pb.PingResponse{Message: "Pong"}, nil
 }
 
+// receiveFirst reads the message that says who the agent is. The sender is not
+// authenticated yet, so time and the number of such connections are limited.
+func (s *Server) receiveFirst(stream pb.HelloService_ConnectStreamServer) (*pb.AgentMessage, error) {
+	if s.firstMessages.Add(1) > maxFirstMessages {
+		s.firstMessages.Add(-1)
+		return nil, &streamError{code: codes.Unavailable, reason: "too many agents are connecting at once, try again later"}
+	}
+	limit := s.firstMessageLimit
+	if limit <= 0 {
+		limit = defaultFirstMessageTimeout
+	}
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+
+	type received struct {
+		msg *pb.AgentMessage
+		err error
+	}
+	first := make(chan received, 1)
+	go func() {
+		// Recv returns when this handler does, because that ends the stream.
+		msg, err := stream.Recv()
+		s.firstMessages.Add(-1)
+		first <- received{msg, err}
+	}()
+	select {
+	case in := <-first:
+		return in.msg, in.err
+	case <-timer.C:
+		return nil, &streamError{code: codes.Unavailable, reason: "the agent did not send its first message in time"}
+	case <-s.stopping():
+		return nil, &streamError{code: codes.Unavailable, reason: "the server is stopping"}
+	}
+}
+
 // ConnectStream implements the bidirectional streaming RPC
 func (s *Server) ConnectStream(stream pb.HelloService_ConnectStreamServer) error {
 	var agentID string
 
 	// Wait for the first message to get the agent ID
-	msg, err := stream.Recv()
+	msg, err := s.receiveFirst(stream)
 	if err != nil {
 		s.logger.Error("Failed to receive initial message", zap.Error(err))
+		var refused *streamError
+		if errors.As(err, &refused) {
+			return err
+		}
 		return fmt.Errorf("failed to receive initial message: %w", err)
 	}
 

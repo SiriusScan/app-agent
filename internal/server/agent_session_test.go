@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/SiriusScan/app-agent/internal/command"
 	"github.com/SiriusScan/app-agent/internal/template/types"
@@ -474,6 +475,146 @@ func TestUnsavedResultMakesAgentSendItAgain(t *testing.T) {
 	}
 	if len(stream.frames) != 0 {
 		t.Fatal("unsaved result acknowledged")
+	}
+}
+
+func TestTooManyResultsWaitInsteadOfEndingTheConnection(t *testing.T) {
+	srv, responses, _, _ := sessionTestServer("")
+	stream, done := connect(t, srv)
+	conn := srv.agentConnection("fixture")
+	responses.setErr(errors.New("synthetic outage"))
+	const sent = maxResultsInProgress + 8
+	for i := range sent {
+		stream.result(&pb.CommandResult{Command: "whoami", CommandId: fmt.Sprintf("fixture:%d", i)})
+	}
+	stream.heartbeat("after-results")
+	eventually(t, "full budget", func() bool { n, _ := conn.saving.inUse(); return n == maxResultsInProgress })
+	time.Sleep(20 * time.Millisecond)
+	if n, _ := conn.saving.inUse(); n != maxResultsInProgress || len(done) != 0 || conn.hasScan("after-results") {
+		t.Fatalf("%d results in progress, connection ended=%v", n, len(done) != 0)
+	}
+	if len(stream.frames) != 0 {
+		t.Fatal("unsaved result acknowledged")
+	}
+
+	responses.setErr(nil)
+	acknowledged := make(map[string]bool)
+	for range sent {
+		acknowledged[awaitTestValue(t, stream.frames).GetAcknowledgment().GetCommandId()] = true
+	}
+	if len(acknowledged) != sent {
+		t.Fatalf("%d results acknowledged, want %d", len(acknowledged), sent)
+	}
+	eventually(t, "heartbeat after the results", func() bool { return conn.hasScan("after-results") })
+}
+
+func TestWaitingResultDoesNotBlockTheEndOfTheConnection(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		t.Run(fmt.Sprintf("server stops=%v", stop), func(t *testing.T) {
+			srv, _, _, _ := sessionTestServer("")
+			srv.syncCtx, srv.syncCancel = context.WithCancel(context.Background())
+			defer srv.syncCancel()
+			stream, done := connect(t, srv)
+			conn := srv.agentConnection("fixture")
+			if !conn.saving.wait(maxResultBytes, 1, maxResultBytes, nil, nil) {
+				t.Fatal("no room")
+			}
+			stream.result(&pb.CommandResult{Command: scanCommand, CommandId: "fixture:1"})
+			eventually(t, "waiting result", func() bool { return srv.agentWorksOn("fixture", "scan-a") })
+			if stop {
+				srv.syncCancel()
+			} else {
+				conn.end(&streamError{code: codes.Aborted, reason: "replaced"})
+			}
+			if err := awaitTestValue(t, done); err == nil {
+				t.Fatal("stream ended without a reason")
+			}
+			if srv.agentWorksOn("fixture", "scan-a") {
+				t.Fatal("scan is still held for a result that was dropped")
+			}
+		})
+	}
+}
+
+func TestResultBytesAreBounded(t *testing.T) {
+	srv, responses, _, _ := sessionTestServer("")
+	responses.setErr(errors.New("synthetic outage"))
+	payload := make([]byte, 30<<20)
+	var conns []*agentConn
+	var handlers sync.WaitGroup
+	// Three large results from each of five agents.
+	for i := range 5 {
+		agentID := fmt.Sprintf("agent-%d", i)
+		stream := &scriptedStream{ctx: t.Context(), frames: make(chan *pb.ServerMessage, 8)}
+		conn := newAgentConn(stream)
+		conns = append(conns, conn)
+		handlers.Add(1)
+		go func() {
+			defer handlers.Done()
+			for n := range 3 {
+				result := &pb.CommandResult{Command: "whoami", CommandId: fmt.Sprintf("%s:%d", agentID, n)}
+				result.ProtoReflect().SetUnknown(append(protowire.AppendVarint(
+					protowire.AppendTag(nil, 1000, protowire.BytesType), uint64(len(payload))), payload...))
+				srv.handleCommandResult(agentID, result, conn)
+			}
+		}()
+	}
+	eventually(t, "full budget", func() bool { n, _ := srv.savingResults.inUse(); return n == 8 })
+	time.Sleep(20 * time.Millisecond)
+	if n, size := srv.savingResults.inUse(); n != 8 || size > maxServerResultBytes {
+		t.Fatalf("server saves %d results with %d bytes", n, size)
+	}
+	for _, conn := range conns {
+		if n, size := conn.saving.inUse(); n > 2 || size > maxResultBytes {
+			t.Fatalf("connection saves %d results with %d bytes", n, size)
+		}
+	}
+	responses.setErr(nil)
+	handlers.Wait()
+	srv.background.Wait()
+	if n, size := srv.savingResults.inUse(); n != 0 || size != 0 {
+		t.Fatalf("budget not returned: %d results, %d bytes", n, size)
+	}
+	if len(responses.responses) != 15 {
+		t.Fatalf("%d results stored, want 15", len(responses.responses))
+	}
+}
+
+func TestSilentConnectionsAreBounded(t *testing.T) {
+	srv, _, _, _ := sessionTestServer("")
+	open := func() (*scriptedStream, <-chan error) {
+		// As in gRPC, the stream context ends when the handler returns.
+		ctx, cancel := context.WithCancel(t.Context())
+		stream := &scriptedStream{ctx: ctx, incoming: make(chan *pb.AgentMessage, 1), frames: make(chan *pb.ServerMessage, 8)}
+		done := make(chan error, 1)
+		go func() {
+			err := srv.ConnectStream(stream)
+			cancel()
+			done <- err
+		}()
+		return stream, done
+	}
+	srv.firstMessageLimit = 200 * time.Millisecond
+	var silent []<-chan error
+	for range maxFirstMessages {
+		_, done := open()
+		silent = append(silent, done)
+	}
+	eventually(t, "silent connections", func() bool { return srv.firstMessages.Load() == maxFirstMessages })
+	_, refused := open()
+	if err := awaitTestValue(t, refused); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "too many") {
+		t.Fatalf("got %v, want a refusal", err)
+	}
+	for _, done := range silent {
+		if err := awaitTestValue(t, done); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "in time") {
+			t.Fatalf("got %v, want a timeout", err)
+		}
+	}
+	eventually(t, "free places", func() bool { return srv.firstMessages.Load() == 0 })
+	connect(t, srv)
+	time.Sleep(2 * srv.firstMessageLimit)
+	if srv.agentConnection("fixture") == nil {
+		t.Fatal("the limit for the first message ended a working connection")
 	}
 }
 

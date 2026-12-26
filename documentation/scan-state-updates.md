@@ -47,6 +47,16 @@ redelivery are then disconnected with `Unavailable`, so they reconnect and send
 the result again. Older agents cannot resend it, and the supervisor ends their
 part of the scan.
 
+At most 32 results or 64 MiB per connection, and 256 MiB for all connections, are
+saved at the same time. At a limit the server stops reading from the connection
+until there is room. Nothing is lost and the connection stays open, but the
+agent's next heartbeats wait as well. A scan whose result waits counts as active.
+
+## New connections
+
+An agent has 10 seconds to send its first message, and at most 32 connections may
+be waiting for theirs. Others are ended with `Unavailable`, and agents try again.
+
 ## Ending scans that no agent will finish
 
 The agent server checks `currentScan` every 5 seconds.
