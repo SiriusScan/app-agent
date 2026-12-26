@@ -110,7 +110,8 @@ for image in "${FAULT_RABBITMQ_IMAGE:=rabbitmq:3}" "${FAULT_VALKEY_IMAGE:=valkey
 done
 start "$rabbit" 5672 "$FAULT_RABBITMQ_IMAGE"
 export FAULT_RABBITMQ_CONTAINER=$rabbit FAULT_RABBITMQ_URL="amqp://guest:guest@127.0.0.1:$port/"
-start "$valkey" 6379 "$FAULT_VALKEY_IMAGE" valkey-server --appendonly yes --appendfsync always
+# Valkey saves once when it is stopped. Saving on every write stalls it for seconds on a busy disk.
+start "$valkey" 6379 "$FAULT_VALKEY_IMAGE" valkey-server --appendonly no --save 3600 1
 export FAULT_VALKEY_CONTAINER=$valkey FAULT_VALKEY_ADDR="127.0.0.1:$port"
 
 export FAULT_WORK=$work
