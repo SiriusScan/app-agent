@@ -887,12 +887,20 @@ func TestStreamsOfOneConnectionPushOutTheirOwn(t *testing.T) {
 }
 
 func TestFindingsWithoutHostWaitForDNSAndThenFail(t *testing.T) {
+	silence := &net.DNSError{Err: "server misbehaving", IsTemporary: true}
+	unknown := &net.DNSError{Err: "no such host", IsNotFound: true}
 	const output = `{"summary":{"host":"web-01"},"results":[{"template_id":"CVE-1","matched":true}]}`
 	for _, tc := range []struct {
 		name, status string
+		dns          error
 		recovers     bool
 		findings     int
-	}{{"DNS recovers", "completed", true, 1}, {"DNS stays away", "failed", false, 0}} {
+		reason       string
+	}{
+		{"DNS recovers", "completed", silence, true, 1, ""},
+		{"DNS stays away", "failed", silence, false, 0, "DNS did not answer"},
+		{"name unknown", "failed", unknown, false, 0, "does not lead to a host"},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, _, state, _ := sessionTestServer(testScan(t, "completed", "fixture"))
 			srv.resultRetryWindow = 100 * time.Millisecond
@@ -904,7 +912,7 @@ func TestFindingsWithoutHostWaitForDNSAndThenFail(t *testing.T) {
 				if lookups.Add(1) > 4 && tc.recovers {
 					return []string{"192.0.2.9"}, nil
 				}
-				return nil, &net.DNSError{Err: "server misbehaving", IsTemporary: true}
+				return nil, tc.dns
 			}
 			if err := srv.saveResult(receivedResult{agentID: "fixture", scanID: "scan-a",
 				result: &pb.CommandResult{Output: output}}); err != nil {
@@ -919,7 +927,7 @@ func TestFindingsWithoutHostWaitForDNSAndThenFail(t *testing.T) {
 			if scan.Status != tc.status || len(scan.Vulnerabilities) != tc.findings || row == nil || row.Status != tc.status {
 				t.Fatalf("scan %s, findings %v, row %+v", scan.Status, scan.Vulnerabilities, row)
 			}
-			if !tc.recovers && !strings.Contains(row.Error, "DNS did not answer") {
+			if !strings.Contains(row.Error, tc.reason) {
 				t.Fatalf("reason %q", row.Error)
 			}
 		})

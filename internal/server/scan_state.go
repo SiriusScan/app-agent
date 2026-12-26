@@ -287,14 +287,19 @@ func (s *Server) mergeAgentScanState(ctx context.Context, kv scanStateStore, age
 			}
 		}
 		hostIP := s.resolveAgentHostIP(agentID, hostname, primaryIP, dns, scan)
-		if hostIP == "" && dns.uncertain && result.ExitCode == 0 && len(vulns) > 0 {
-			return "", false, errAgentHostUnknown // Do not record success and drop the findings.
+		// Never record success and drop the findings.
+		unmatched := hostIP == "" && result.ExitCode == 0 && len(vulns) > 0
+		if unmatched && dns.uncertain {
+			return "", false, errAgentHostUnknown
 		}
 		now := time.Now().UTC().Format(time.RFC3339)
 		meta.DispatchedAgents = appendUniqueString(meta.DispatchedAgents, agentID)
 		entry := AgentStatusEntry{AgentID: agentID, CompletedAt: now, Status: "completed"}
 		if result.ExitCode != 0 {
 			entry.Status, entry.Error = "failed", result.Error
+		} else if unmatched {
+			entry.Status, entry.Error = "failed", fmt.Sprintf(
+				"The findings of agent %s could not be matched to a host. The agent reported no IPv4 address, and its name does not lead to a host in this scan.", agentID)
 		} else if hostIP != "" {
 			entry.HostsFound, entry.VulnerabilitiesFound = 1, len(vulns)
 		}

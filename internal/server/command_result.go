@@ -193,7 +193,7 @@ func (s *Server) saveResult(received receivedResult) error {
 // matched to a host.
 func (s *Server) failUnmatchedResult(received receivedResult) error {
 	received.result = &pb.CommandResult{ExitCode: 1, Error: fmt.Sprintf(
-		"The findings of agent %s could not be matched to a host, because DNS did not answer. Check DNS on the agent server, then scan again.",
+		"The findings of agent %s could not be matched to a host, because the agent reported no IPv4 address and DNS did not answer for all of its names. Check DNS on the agent server, then scan again.",
 		received.agentID)}
 	ctx, cancel := context.WithTimeout(context.Background(), resultAttemptTimeout)
 	defer cancel()

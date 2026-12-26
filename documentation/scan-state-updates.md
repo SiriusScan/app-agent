@@ -16,7 +16,8 @@ When only DNS can match an agent to a scan target, its hostname and ID are looke
 at the same time, before the compare-and-set, with 1 second for both. If DNS gives no
 answer, the server does not guess a host. Findings go to the primary IP address that
 the agent reports. Without one, the server tries again for up to 2 minutes and then
-marks the agent `failed` with a reason. Scans without targets need no lookup.
+marks the agent `failed` with a reason. If DNS answers but no host fits, that happens
+at once. Scans without targets need no lookup.
 
 Terminal or cancelling scans, disabled/terminal agent sub-scans, and already
 terminal agent outcomes cannot be overwritten by late callbacks. Enabled
@@ -72,7 +73,8 @@ be waiting for theirs. When all places are taken, a new one replaces the oldest 
 from the TCP connection, or else the address, that holds most of them. The replaced
 one ends with `Unavailable`, and agents try again. A few silent senders therefore
 cannot keep agents out. A flood from many addresses, or over many connections from
-the agents' own address, still can. Use a firewall to limit who reaches the port.
+the agents' own address, still can, and agents that share one connection through an
+HTTP/2 proxy are pushed out sooner. Use a firewall to limit who reaches the port.
 
 ## Ending scans that no agent will finish
 
