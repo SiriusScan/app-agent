@@ -305,6 +305,12 @@ func (s *scanSetup) scanWithoutLegacy(t *testing.T) {
 	}
 }
 
+func TestEmptyScanIDIsRefused(t *testing.T) {
+	if _, err := (&ScanCommand{}).parseArgs("--all --scan-id="); err == nil {
+		t.Error("an empty scan ID must not pass for a standalone scan")
+	}
+}
+
 // The agent cannot know what became of a coordinated scan, so it names it.
 func TestCoordinatedScanNamesTheScan(t *testing.T) {
 	setup := newScanSetup(t)

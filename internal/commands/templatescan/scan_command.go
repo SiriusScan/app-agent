@@ -335,6 +335,9 @@ func (c *ScanCommand) parseArgs(args string) (*ScanConfig, error) {
 				}
 			} else if strings.HasPrefix(parts[i], "--scan-id=") {
 				config.ScanID = strings.TrimPrefix(parts[i], "--scan-id=")
+				if config.ScanID == "" { // must not pass for a standalone scan
+					return nil, fmt.Errorf("--scan-id requires a value")
+				}
 			} else if strings.HasPrefix(parts[i], "--workers=") {
 				w, err := strconv.Atoi(strings.TrimPrefix(parts[i], "--workers="))
 				if err != nil {
