@@ -496,6 +496,7 @@ func TestResultOfUnknownDispatchNeedsRosterEntry(t *testing.T) {
 	}
 	t.Run("sent before reconnect", func(t *testing.T) {
 		srv, _, state, _ := sessionTestServer(testScan(t, "completed", "other"))
+		state.editScan(t, "running", "dispatching") // An older UI lists the agent later.
 		before := state.value("currentScan")
 		first, _ := connect(t, srv)
 		queueCommand(t, srv, scanCommand, "scan-request")
@@ -509,7 +510,7 @@ func TestResultOfUnknownDispatchNeedsRosterEntry(t *testing.T) {
 	})
 }
 
-func TestScanCommandForEndedScanIsRefused(t *testing.T) {
+func TestScanCommandNeedsCurrentScanWithThisAgent(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		edit  func(*fakeScanStateStore)
@@ -520,7 +521,34 @@ func TestScanCommandForEndedScanIsRefused(t *testing.T) {
 		{"completed", func(f *fakeScanStateStore) { f.editScan(t, "completed", "") }, false},
 		{"agent part failed", func(f *fakeScanStateStore) { f.editScan(t, "running", "failed") }, false},
 		{"read error", func(f *fakeScanStateStore) { f.editScan(t, "completed", ""); f.readErr = errors.New("synthetic") }, true},
-		{"missing", func(f *fakeScanStateStore) { delete(f.values, "currentScan") }, true},
+		{"reset", func(f *fakeScanStateStore) { delete(f.values, "currentScan") }, false},
+		{"replaced", func(f *fakeScanStateStore) {
+			scan := decodeTestScan(t, f.values["currentScan"])
+			scan.ID = "scan-b"
+			f.values["currentScan"] = encodeTestScan(t, scan)
+		}, false},
+		{"damaged", func(f *fakeScanStateStore) { f.values["currentScan"] = "not base64" }, false},
+		{"damaged agent list", func(f *fakeScanStateStore) {
+			scan := decodeTestScan(t, f.values["currentScan"])
+			agent := scan.SubScans["agent"]
+			agent.Metadata = json.RawMessage(`[]`)
+			scan.SubScans["agent"] = agent
+			f.values["currentScan"] = encodeTestScan(t, scan)
+		}, false},
+		{"network only", func(f *fakeScanStateStore) {
+			scan := decodeTestScan(t, f.values["currentScan"])
+			delete(scan.SubScans, "agent")
+			f.values["currentScan"] = encodeTestScan(t, scan)
+		}, false},
+		{"not in roster", func(f *fakeScanStateStore) { f.values["currentScan"] = testScan(t, "running", "other") }, false},
+		{"older UI still dispatching", func(f *fakeScanStateStore) {
+			f.values["currentScan"] = testScan(t, "running")
+			f.editScan(t, "running", "dispatching")
+		}, true},
+		{"agent already done", func(f *fakeScanStateStore) {
+			f.values["currentScan"] = testScan(t, "running", "fixture", "other")
+			testMerge(t, f, "fixture", 0)
+		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, _, state, replies := sessionTestServer(testScan(t, "running", "fixture"))
@@ -530,6 +558,9 @@ func TestScanCommandForEndedScanIsRefused(t *testing.T) {
 			reply := commandReplies(t, replies)["scan-request"]
 			if reply.Success != tc.sends || (len(stream.frames) == 1) != tc.sends {
 				t.Fatalf("reply %+v, frames %d, want sent=%v", reply, len(stream.frames), tc.sends)
+			}
+			if !tc.sends && (reply.Error == "" || strings.Contains(reply.Error, "not connected")) {
+				t.Fatalf("the UI would send this command again: %q", reply.Error)
 			}
 			if srv.agentWorksOn("fixture", "scan-a") != tc.sends {
 				t.Fatal("scan activity does not match the dispatch")

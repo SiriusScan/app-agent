@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -636,7 +637,7 @@ func (s *Server) handleExecuteCommand(cmd CommandMessage) {
 
 	targetAgentID := cmd.Target.ID
 
-	if refusal := s.refuseScanDispatch(extractScanID(cmd.Command)); refusal != "" {
+	if refusal := s.refuseScanDispatch(targetAgentID, extractScanID(cmd.Command)); refusal != "" {
 		s.logger.Warn("Refusing agent scan command", zap.String("agentId", targetAgentID), zap.String("reason", refusal))
 		s.replyToCommand(cmd, CommandResponse{Success: false, Error: refusal})
 		return
@@ -678,8 +679,9 @@ func (s *Server) handleExecuteCommand(cmd CommandMessage) {
 }
 
 // refuseScanDispatch returns why a coordinated scan command must not run, or ""
-// when it may. A failed read does not block the command.
-func (s *Server) refuseScanDispatch(scanID string) string {
+// when it may. Commands can wait in the queue while the scan is reset or
+// replaced. A failed read does not block the command.
+func (s *Server) refuseScanDispatch(agentID, scanID string) string {
 	kv := s.scanStateStore()
 	if scanID == "" || kv == nil {
 		return ""
@@ -687,23 +689,44 @@ func (s *Server) refuseScanDispatch(scanID string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), scanStateReadTimeout)
 	defer cancel()
 	raw, exists, err := kv.Get(ctx, "currentScan")
-	if err != nil || !exists {
-		if err != nil {
-			s.logger.Warn("Could not check the scan before sending its command", zap.String("scan_id", scanID), zap.Error(err))
-		}
+	if err != nil {
+		s.logger.Warn("Could not check the scan before sending its command", zap.String("scan_id", scanID), zap.Error(err))
 		return ""
+	}
+	if !exists {
+		return "This scan was reset. Start a new scan."
 	}
 	_, scan, err := decodeCurrentScan(raw)
-	if err != nil || scan.ID != scanID {
-		return ""
+	if err != nil {
+		s.logger.Error("Current scan is not valid", zap.String("scan_id", scanID), zap.Error(err))
+		return "The stored scan is damaged. Start a new scan."
 	}
-	for _, state := range []string{scan.Status, scan.SubScans["agent"].Status} {
+	if scan.ID != scanID {
+		return "A newer scan replaced this one. Start a new scan."
+	}
+	agent, ok := scan.SubScans["agent"]
+	for _, state := range []string{scan.Status, agent.Status} {
 		if state == "cancelling" || state == "cancelled" {
 			return "This scan is being cancelled or was cancelled. Start a new scan."
 		}
 		if terminalScanStatus(state) {
 			return "This scan has already ended. Start a new scan."
 		}
+	}
+	if !ok || !agent.Enabled {
+		return "This scan does not include agents. Start a new scan."
+	}
+	meta, err := decodeAgentMetadata(agent.Metadata)
+	if err != nil {
+		s.logger.Error("Agent list of the current scan is not valid", zap.String("scan_id", scanID), zap.Error(err))
+		return "The stored scan is damaged. Start a new scan."
+	}
+	// An older UI adds the agents only after it has sent every command.
+	if agent.Status != "dispatching" && !slices.Contains(meta.DispatchedAgents, agentID) {
+		return "Agent " + agentID + " is not part of this scan. Start a new scan."
+	}
+	if row := agentRow(&meta, agentID); row != nil && (terminalScanStatus(row.Status) || row.Status == "cancelling") {
+		return "Agent " + agentID + " has already ended its part of this scan. Start a new scan."
 	}
 	return ""
 }

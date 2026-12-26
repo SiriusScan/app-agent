@@ -71,8 +71,15 @@ Agents that still work on a scan that ended, is being cancelled, was replaced or
 was reset receive `CANCEL_SCAN`. So does an agent whose own part has already
 failed or was cancelled. The message is repeated after 30 seconds if the agent
 still lists the scan. Agents that predate `CANCEL_SCAN` finish the scan and their
-result is ignored. A command for a scan that has ended or is being cancelled is
-refused before it reaches the agent.
+result is ignored.
+
+A scan command can wait in the queue while the scan changes. The server reads
+`currentScan` before it sends the command, and refuses it when the scan was reset,
+replaced, damaged, ended or is being cancelled, when the agent is not in
+`dispatched_agents`, or when the agent's row already has a final status. While the
+agent part is `dispatching` the agent may be missing from the list, because older
+UIs write the list last. If Valkey cannot be read the command is sent; the
+supervisor stops the agent later if the scan is no longer current.
 
 `agent_scan:{scanID}` is compared with `currentScan` on every check and repaired
 when another writer replaced it.
