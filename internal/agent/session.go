@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
 
 	pb "github.com/SiriusScan/app-agent/proto/hello"
 )
@@ -62,10 +63,15 @@ func (a *Agent) RunSession(ctx context.Context) SessionEnd {
 	} else if certErr := t.handshake.certificateError(); certErr != nil {
 		end.Class, end.Err = FailureCertificate, certErr
 	}
-	if end.Class == FailureTooLarge {
-		a.work.replaceTooLarge()
-	}
+	a.replaceRefused(err)
 	return end
+}
+
+// replaceRefused replaces the result that ended the session by its size, if one did.
+func (a *Agent) replaceRefused(err error) {
+	if size, ok := refusedMessageSize(err); ok {
+		a.work.replaceTooLarge(func(r *pb.CommandResult) bool { return proto.Size(a.resultMessage(r)) == size })
+	}
 }
 
 func (a *Agent) serve(parent context.Context, t *grpcTransport, accepted *time.Time) error {

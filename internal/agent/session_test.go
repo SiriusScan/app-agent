@@ -18,6 +18,7 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestClassifyStreamError(t *testing.T) {
@@ -32,7 +33,8 @@ func TestClassifyStreamError(t *testing.T) {
 		{"unauthenticated", status.Error(codes.Unauthenticated, "agent token authentication failed"), FailureRejected},
 		{"permission denied", status.Error(codes.PermissionDenied, "enrollment refused"), FailureRejected},
 		{"duplicate", status.Error(codes.Aborted, "replaced"), FailureDuplicate},
-		{"too large", status.Error(codes.ResourceExhausted, "received message larger than max"), FailureTooLarge},
+		{"too large", status.Error(codes.ResourceExhausted, "error receiving message from agent: rpc error: code = ResourceExhausted desc = grpc: received message larger than max (5242900 vs. 4194304)"), FailureTooLarge},
+		{"server overloaded", status.Error(codes.ResourceExhausted, "too many results in progress"), FailureNetwork},
 		{"stopping", status.Error(codes.Unavailable, "agent token authentication failed: store unavailable"), FailureNetwork},
 		{"text of a known code is ignored", status.Error(codes.Unavailable, "agent token authentication failed: token mismatch"), FailureNetwork},
 		{"plain error", errors.New("agent token validation failed"), FailureNetwork},
@@ -177,21 +179,86 @@ func sentIDs(w *workList) []string {
 	return ids
 }
 
-func TestResultIsSentOncePerSessionAtMostThreeTimes(t *testing.T) {
+func TestResultIsSentOncePerSessionUntilAcknowledged(t *testing.T) {
 	w := newWorkList(zap.NewNop())
 	w.enqueue("c1", "scan --scan-id=s1")
 	complete(t, w, "done")
-	for i := range 4 {
+	for i := range 10 {
 		w.beginSession()
-		want := []string{"c1"}
-		if i == 3 {
-			want = []string{}
+		if got := sentIDs(w); !reflect.DeepEqual(got, []string{"c1"}) {
+			t.Fatalf("session %d sent %v", i+1, got)
 		}
-		if got := sentIDs(w); !reflect.DeepEqual(got, want) {
-			t.Fatalf("session %d sent %v, want %v", i+1, got, want)
+		if len(w.activeScans()) != 1 {
+			t.Fatalf("session %d: scan no longer active", i+1)
 		}
-		if active := len(w.activeScans()) == 1; active != (i < 3) {
-			t.Fatalf("session %d: scan active = %v", i+1, active)
+	}
+	w.acknowledge("c1")
+	w.beginSession()
+	if got := sentIDs(w); len(got) != 0 {
+		t.Fatalf("sent %v after the acknowledgment", got)
+	}
+}
+
+func TestUnacknowledgedResultsAreLimited(t *testing.T) {
+	w := newWorkList(zap.NewNop())
+	for i := range maxUnacknowledged + 3 {
+		w.enqueue(fmt.Sprint(i), fmt.Sprintf("scan --scan-id=s%d", i))
+		complete(t, w, "done")
+	}
+	w.beginSession()
+	if got := sentIDs(w); len(got) != maxUnacknowledged {
+		t.Fatalf("sent %v", got)
+	}
+	<-w.resultReady
+	for name, free := range map[string]func(){
+		"acknowledged": func() { w.acknowledge("3") },
+		"cancelled":    func() { w.cancelScan("s4") },
+	} {
+		free()
+		select {
+		case <-w.resultReady:
+		default:
+			t.Fatalf("%s: sender not woken", name)
+		}
+		if got := sentIDs(w); len(got) != 1 {
+			t.Fatalf("%s: sent %v, want one more", name, got)
+		}
+	}
+}
+
+func TestWelcomeAnswerDoesNotReplaceRealResult(t *testing.T) {
+	w := newWorkList(zap.NewNop())
+	for i := range maxHeldResults {
+		w.enqueue(fmt.Sprint(i), "command")
+		complete(t, w, "done")
+	}
+	w.enqueue(welcomeCommandID, "internal:status")
+	complete(t, w, "ok")
+	if len(w.results) != maxHeldResults || w.results[0].msg.CommandId != "0" {
+		t.Fatalf("%d results held, oldest %s", len(w.results), w.results[0].msg.CommandId)
+	}
+}
+
+func TestOnlyTheRefusedResultIsReplaced(t *testing.T) {
+	a := NewAgent(&config.AgentConfig{AgentID: "agent"}, zap.NewNop())
+	for i, size := range []int{3 << 20, 2 << 20} {
+		a.work.enqueue(fmt.Sprint(i), "command")
+		complete(t, a.work, strings.Repeat("x", size))
+	}
+	a.work.beginSession()
+	sentIDs(a.work)
+	size := proto.Size(a.resultMessage(a.work.results[1].msg))
+	for _, tc := range []struct {
+		text     string
+		replaced bool
+	}{
+		{"too many results in progress", false},
+		{"grpc: received message larger than max (99 vs. 10)", false},
+		{fmt.Sprintf("grpc: received message larger than max (%d vs. 10)", size), true},
+	} {
+		a.replaceRefused(status.Error(codes.ResourceExhausted, tc.text))
+		if a.work.results[0].msg.ExitCode != 0 || (a.work.results[1].msg.ExitCode != 0) != tc.replaced {
+			t.Fatalf("%s: wrong result replaced", tc.text)
 		}
 	}
 }

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -17,11 +18,10 @@ const (
 	maxQueuedCommands = 100
 	maxHeldResults    = 100
 	maxHeldBytes      = 64 << 20
-	maxResultSends    = 3
 	maxResultAge      = 15 * time.Minute
-	// Results above this size are suspects when the server reports that a
-	// message was too large. Older servers accept 4 MB.
-	largeResultBytes = 1 << 20
+	// The server saves results in the background and ends the connection when
+	// too many are in progress (32), so only a few may await acknowledgment.
+	maxUnacknowledged = 8
 
 	// welcomeCommandID marks the status command that opens every session.
 	welcomeCommandID = "welcome-status"
@@ -156,9 +156,11 @@ func (w *workList) holdLocked(j *job, result *pb.CommandResult) {
 		total += r.size
 	}
 	for len(w.results) > 1 && (len(w.results) > maxHeldResults || total > maxHeldBytes) {
-		w.logDropped(w.results[0], "too many results are waiting for the server")
-		total -= w.results[0].size
-		w.results = w.results[1:]
+		// The answer to the welcome command must not push out a real result.
+		oldest := max(0, slices.IndexFunc(w.results, func(r *heldResult) bool { return r.msg.CommandId == welcomeCommandID }))
+		w.logDropped(w.results[oldest], "too many results are waiting for the server")
+		total -= w.results[oldest].size
+		w.results = slices.Delete(w.results, oldest, oldest+1)
 	}
 	signal(w.resultReady)
 }
@@ -174,6 +176,7 @@ func (w *workList) cancelScan(scanID string) bool {
 	w.queue = remove(w.queue, func(j *job) bool { return j.scanID == scanID })
 	w.results = remove(w.results, func(r *heldResult) bool { return r.scanID == scanID })
 	found := len(w.queue)+len(w.results) < before
+	signal(w.resultReady) // the scan's results may have filled the window
 	if w.running != nil && w.running.scanID == scanID {
 		w.running.cancelled = true
 		w.running.cancel()
@@ -210,13 +213,6 @@ func (w *workList) beginSession() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.session++
-	w.results = remove(w.results, func(r *heldResult) bool {
-		if r.sends < maxResultSends {
-			return false
-		}
-		w.logDropped(r, "the server did not confirm it after 3 attempts")
-		return true
-	})
 	w.dropExpiredLocked()
 }
 
@@ -237,28 +233,38 @@ func (w *workList) dropExpiredLocked() {
 	})
 }
 
-// nextResult returns the oldest result not yet sent in this session, or nil.
+// nextResult returns the oldest result not yet sent in this session. It returns
+// nil if there is none or if too many sent ones are not acknowledged yet.
 func (w *workList) nextResult() *pb.CommandResult {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	var next *heldResult
+	unacknowledged := 0
 	for _, r := range w.results {
-		if r.session != w.session {
-			r.session = w.session
-			r.sends++
-			return r.msg
+		if r.session == w.session {
+			unacknowledged++
+		} else if next == nil {
+			next = r
 		}
 	}
-	return nil
+	if next == nil || unacknowledged >= maxUnacknowledged {
+		return nil
+	}
+	next.session = w.session
+	next.sends++
+	return next.msg
 }
 
-// acknowledge forgets a result. Older servers send the command text as the ID.
+// acknowledge forgets a result and makes room to send another one. Older
+// servers send the command text as the ID.
 func (w *workList) acknowledge(id string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	match := func(key func(*pb.CommandResult) string) bool {
 		for i, r := range w.results {
-			if r.sends > 0 && key(r.msg) == id {
+			if r.session == w.session && key(r.msg) == id {
 				w.results = append(w.results[:i:i], w.results[i+1:]...)
+				signal(w.resultReady)
 				return true
 			}
 		}
@@ -269,32 +275,27 @@ func (w *workList) acknowledge(id string) {
 	}
 }
 
-// replaceTooLarge swaps the largest unconfirmed result of this session for a
-// small failed one, so that it cannot end every following session as well. If
-// any message was over the server's limit, the largest one was.
-func (w *workList) replaceTooLarge() {
+// replaceTooLarge swaps the result the server refused for a small failed one, so
+// that it cannot end every following session as well. refused selects it.
+func (w *workList) replaceTooLarge(refused func(*pb.CommandResult) bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	var largest *heldResult
 	for _, r := range w.results {
-		if r.session == w.session && r.size > largeResultBytes && (largest == nil || r.size > largest.size) {
-			largest = r
+		if r.session != w.session || !refused(r.msg) {
+			continue
 		}
-	}
-	if largest == nil {
+		w.logger.Error("The server refused a command result because it is too large; reporting the command as failed",
+			zap.String("command_id", r.msg.CommandId), zap.Int("size_bytes", r.size))
+		r.msg = &pb.CommandResult{
+			Command:       r.msg.Command,
+			CommandId:     r.msg.CommandId,
+			ExitCode:      1,
+			ExecutionTime: r.msg.ExecutionTime,
+			Error:         "The command finished, but its result was too large for the server to accept.",
+		}
+		r.size = proto.Size(r.msg)
 		return
 	}
-	w.logger.Error("The server refused a command result because it is too large; reporting the command as failed",
-		zap.String("command_id", largest.msg.CommandId), zap.Int("size_bytes", largest.size))
-	largest.msg = &pb.CommandResult{
-		Command:       largest.msg.Command,
-		CommandId:     largest.msg.CommandId,
-		ExitCode:      1,
-		ExecutionTime: largest.msg.ExecutionTime,
-		Error:         "The command finished, but its result was too large for the server to accept.",
-	}
-	largest.size = proto.Size(largest.msg)
-	largest.sends = 0
 }
 
 func (w *workList) logDropped(r *heldResult, reason string) {

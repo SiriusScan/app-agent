@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"regexp"
+	"strconv"
 	"strings"
 
 	"google.golang.org/grpc/codes"
@@ -13,7 +15,8 @@ type FailureClass int
 const (
 	// FailureNetwork covers everything that may pass by itself.
 	FailureNetwork FailureClass = iota
-	// FailureTooLarge means a message exceeded the receiver's size limit.
+	// FailureTooLarge means a message exceeded the receiver's size limit. Other
+	// uses of the same status code, such as an overloaded server, are not this.
 	FailureTooLarge
 	// FailureRejected means the server refused the token or the enrollment.
 	FailureRejected
@@ -59,13 +62,33 @@ func classifyStreamError(err error) FailureClass {
 	case codes.Aborted:
 		return FailureDuplicate
 	case codes.ResourceExhausted:
-		return FailureTooLarge
+		if _, ok := refusedMessageSize(err); ok {
+			return FailureTooLarge
+		}
 	case codes.Unknown:
 		if !containsAny(st.Message(), legacyStoreFailures) && containsAny(st.Message(), legacyRejections) {
 			return FailureRejected
 		}
 	}
 	return FailureNetwork
+}
+
+// gRPC reports the size of the refused message and the limit only as text.
+var messageTooLarge = regexp.MustCompile(`received message larger than max \((\d+) vs\. \d+\)`)
+
+// refusedMessageSize returns the size of the message that exceeded the
+// receiver's limit, if that is why the stream ended.
+func refusedMessageSize(err error) (int, bool) {
+	st, ok := status.FromError(err)
+	if !ok || st.Code() != codes.ResourceExhausted {
+		return 0, false
+	}
+	match := messageTooLarge.FindStringSubmatch(st.Message())
+	if match == nil {
+		return 0, false
+	}
+	size, err := strconv.Atoi(match[1])
+	return size, err == nil
 }
 
 func containsAny(text string, parts []string) bool {

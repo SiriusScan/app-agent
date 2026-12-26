@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,6 +36,7 @@ func (f commandFunc) Execute(ctx context.Context, info commands.AgentInfo, _, ar
 var (
 	gateStarted = make(chan struct{}, 10)
 	gateOpen    = make(chan struct{})
+	counted     = make(chan struct{}, 1)
 )
 
 func init() {
@@ -56,6 +58,10 @@ func init() {
 		gateStarted <- struct{}{}
 		<-gateOpen
 		return "", nil
+	}))
+	commands.Register("test:count", commandFunc(func(context.Context, commands.AgentInfo, string) (string, error) {
+		counted <- struct{}{}
+		return "counted", nil
 	}))
 	commands.Register("test:big", commandFunc(func(context.Context, commands.AgentInfo, string) (string, error) {
 		return strings.Repeat("x", 5<<20), nil
@@ -314,6 +320,51 @@ func TestResultFinishedWhileDisconnectedIsDeliveredOnce(t *testing.T) {
 	// c2 was not acknowledged, so it comes again; c1 was.
 	if r := s.result(t); r.CommandId != "c2" {
 		t.Fatalf("expected c2 again, got %v", r)
+	}
+}
+
+// A server that saves slowly ends the connection when more than 32 results are
+// in progress, so a backlog must arrive in small portions.
+func TestBacklogIsDeliveredToSlowServer(t *testing.T) {
+	for _, total := range []int{33, 100} {
+		t.Run(strconv.Itoa(total), func(t *testing.T) {
+			server := newFakeServer(t)
+			startRunner(t, server.config(t), soon)
+			s := receive(t, server.sessions, "a session")
+			for i := range total {
+				s.command(t, strconv.Itoa(i), "test:count")
+				receive(t, counted, "the command to run")
+			}
+			server.grpc.Stop() // nothing was acknowledged
+			server.start(t)
+
+			s = receive(t, server.sessions, "a second session")
+			seen := map[string]bool{}
+			for len(seen) < total {
+				batch := []*pb.CommandResult{s.result(t)}
+				for quiet := false; !quiet; {
+					select {
+					case r := <-s.results:
+						batch = append(batch, r)
+					case <-time.After(30 * time.Millisecond):
+						quiet = true
+					}
+				}
+				if len(batch) > 8 {
+					t.Fatalf("%d results sent without an acknowledgment", len(batch))
+				}
+				for _, r := range batch {
+					if seen[r.CommandId] || r.Output != "counted" {
+						t.Fatalf("result %v repeated or changed", r)
+					}
+					seen[r.CommandId] = true
+					s.acknowledge(t, r.CommandId)
+				}
+			}
+			if n := server.attempts.Load(); n != 2 {
+				t.Fatalf("%d connections, want 2", n)
+			}
+		})
 	}
 }
 

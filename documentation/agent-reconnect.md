@@ -13,8 +13,10 @@ server address, or a `GRPC_TLS_CA_FILE` that cannot be read at startup.
 - Commands and scans keep running while the server is away. Commands run one
   after the other; up to 100 can wait.
 - A finished result is kept in memory until the server confirms it, and is sent
-  again after a reconnect. It is dropped, with a log line, after 3 attempts or
-  15 minutes. Results do not survive a restart of the agent.
+  again after a reconnect. At most 8 results wait for confirmation at a time; the
+  next ones follow as the server confirms them. A result is dropped, with a log
+  line, after 15 minutes, or when more than 100 results or 64 MB are waiting.
+  Results do not survive a restart of the agent.
 - Every heartbeat tells the server which scans the agent is still working on. The
   server decides when a scan counts as failed because its agent is gone.
 - When a scan is cancelled, the agent stops it and sends no result for it.
