@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -13,6 +14,9 @@ import (
 const (
 	scanSupervisorInterval = 5 * time.Second
 	scanSupervisorTimeout  = 10 * time.Second
+	// networkStartLimit is how long the network part of a scan with agents may
+	// wait for the scanner.
+	networkStartLimit = 5 * time.Minute
 )
 
 // scanSupervisor ends agent work that no agent will finish, so every agent scan
@@ -29,6 +33,7 @@ type scanSupervisor struct {
 	firstSeen    map[string]time.Time // unfinished agents
 	missingSince map[string]time.Time // unfinished agents that do not work on the scan
 	idleSince    time.Time            // no agent has work left, but the sub-scan is open
+	networkSince time.Time            // the network part waits for the scanner
 	projected    string               // ended scan whose agent_scan key is up to date
 }
 
@@ -76,8 +81,8 @@ func (v *scanSupervisor) check(ctx context.Context) {
 	}
 	if err != nil {
 		// Agents cannot sign in either while Valkey is down, so give them the
-		// whole grace period again.
-		v.missingSince, v.idleSince = nil, time.Time{}
+		// whole grace period again. The scanner cannot start its part either.
+		v.missingSince, v.idleSince, v.networkSince = nil, time.Time{}, time.Time{}
 		v.server.logger.Warn("Could not read the current scan, no agent scan was changed", zap.Error(err))
 		return
 	}
@@ -109,7 +114,8 @@ func (v *scanSupervisor) check(ctx context.Context) {
 func (v *scanSupervisor) observe(scan *goapistore.ScanResult, meta AgentSubScanMetadata) {
 	now := v.now()
 	if scan.ID != v.scanID {
-		v.scanID, v.firstSeen, v.missingSince, v.idleSince = scan.ID, nil, nil, time.Time{}
+		v.scanID, v.firstSeen, v.missingSince = scan.ID, nil, nil
+		v.idleSince, v.networkSince = time.Time{}, time.Time{}
 	}
 	firstSeen, missingSince := make(map[string]time.Time), make(map[string]time.Time)
 	open := unfinishedAgents(meta)
@@ -134,6 +140,32 @@ func (v *scanSupervisor) observe(scan *goapistore.ScanResult, meta AgentSubScanM
 	} else if v.idleSince.IsZero() {
 		v.idleSince = now
 	}
+	if !agent.Enabled || !networkWaits(scan) {
+		v.networkSince = time.Time{}
+	} else if v.networkSince.IsZero() {
+		v.networkSince = now
+	}
+}
+
+func networkWaits(scan *goapistore.ScanResult) bool {
+	network := scan.SubScans["network"]
+	return network.Enabled && network.Status == "pending" && !terminalScanStatus(scan.Status)
+}
+
+// failWaitingNetwork ends a network part that the scanner never started, because
+// its message was lost or never sent.
+func (v *scanSupervisor) failWaitingNetwork(scan *goapistore.ScanResult, now time.Time) bool {
+	if !networkWaits(scan) || v.networkSince.IsZero() || now.Sub(v.networkSince) < networkStartLimit {
+		return false
+	}
+	network := scan.SubScans["network"]
+	metadata := json.RawMessage(`{"submission_error":"not_started"}`)
+	if merged, err := overlayJSONFields(network.Metadata, metadata); err == nil {
+		metadata = merged
+	}
+	network.Status, network.Metadata = "failed", metadata
+	scan.SubScans["network"] = network
+	return true
 }
 
 // unlistedWork reports whether an agent without a status row works on the scan.
@@ -150,7 +182,9 @@ func (v *scanSupervisor) unlistedWork(scanID string, meta AgentSubScanMetadata) 
 // settle writes the outcome of agents that will not finish and returns the scan
 // as it is stored now.
 func (v *scanSupervisor) settle(ctx context.Context, scan *goapistore.ScanResult, meta AgentSubScanMetadata) (*goapistore.ScanResult, AgentSubScanMetadata, error) {
-	_, err := updateScanState(ctx, v.kv, "currentScan", false, func(raw string, _ bool) (string, bool, error) {
+	networkFailed := false
+	changed, err := updateScanState(ctx, v.kv, "currentScan", false, func(raw string, _ bool) (string, bool, error) {
+		networkFailed = false
 		decoded, fresh, err := decodeCurrentScan(raw)
 		if err != nil {
 			return "", false, err
@@ -164,19 +198,25 @@ func (v *scanSupervisor) settle(ctx context.Context, scan *goapistore.ScanResult
 		if fresh.ID != v.scanID || !ok || !agent.Enabled {
 			return "", false, nil
 		}
-		if !v.apply(fresh, &agent, &freshMeta) {
+		networkFailed = v.failWaitingNetwork(fresh, v.now())
+		if !v.apply(fresh, &agent, &freshMeta, networkFailed) {
 			return "", false, nil
 		}
 		updated, err := encodeCurrentScan(decoded, fresh, agent, freshMeta)
 		meta = freshMeta
 		return updated, err == nil, err
 	})
+	if changed && networkFailed {
+		v.server.logger.Warn("The scanner did not start the network part of the scan, it counts as failed",
+			zap.String("scan_id", scan.ID), zap.String("waited", plainDuration(networkStartLimit)))
+	}
 	return scan, meta, err
 }
 
 // apply changes the scan by the rules in documentation/scan-state-updates.md. It
-// may run several times on fresh copies of the scan.
-func (v *scanSupervisor) apply(scan *goapistore.ScanResult, agent *goapistore.SubScan, meta *AgentSubScanMetadata) bool {
+// may run several times on fresh copies of the scan. changed says that the scan
+// already differs from the stored one.
+func (v *scanSupervisor) apply(scan *goapistore.ScanResult, agent *goapistore.SubScan, meta *AgentSubScanMetadata, changed bool) bool {
 	now := v.now()
 	stamp := now.UTC().Format(time.RFC3339)
 	open := unfinishedAgents(*meta)
@@ -191,9 +231,11 @@ func (v *scanSupervisor) apply(scan *goapistore.ScanResult, agent *goapistore.Su
 		for _, id := range open {
 			endAgentRow(meta, id, "cancelled", reason, stamp)
 		}
-		changed := false
 		if len(open) > 0 || !terminalScanStatus(agent.Status) {
-			agent.Status, changed = "cancelled", true
+			if !terminalScanStatus(agent.Status) {
+				agent.Status = "cancelled"
+			}
+			changed = true
 			countProgress(agent, *meta)
 		}
 		if cancelling && terminalScanStatus(enabledScanStatus(scan, agent.Status)) {
@@ -205,13 +247,27 @@ func (v *scanSupervisor) apply(scan *goapistore.ScanResult, agent *goapistore.Su
 		return changed
 	}
 
-	if terminalScanStatus(agent.Status) {
+	if !terminalScanStatus(agent.Status) && v.settleAgents(scan.ID, agent, meta, open, now) {
+		changed = true
+	}
+	if !changed {
 		return false
 	}
+	if status := enabledScanStatus(scan, agent.Status); terminalScanStatus(status) {
+		scan.Status = status
+		if scan.EndTime == "" {
+			scan.EndTime = stamp
+		}
+	}
+	return true
+}
+
+// settleAgents fails agents that will not finish and updates the agent part.
+func (v *scanSupervisor) settleAgents(scanID string, agent *goapistore.SubScan, meta *AgentSubScanMetadata, open []string, now time.Time) bool {
 	changed := false
 	for _, id := range open {
-		if reason := v.failureReason(*meta, id, scan.ID, now); reason != "" {
-			endAgentRow(meta, id, "failed", reason, stamp)
+		if reason := v.failureReason(*meta, id, scanID, now); reason != "" {
+			endAgentRow(meta, id, "failed", reason, now.UTC().Format(time.RFC3339))
 			changed = true
 		}
 	}
@@ -225,12 +281,6 @@ func (v *scanSupervisor) apply(scan *goapistore.ScanResult, agent *goapistore.Su
 		agent.Status, _, _ = aggregateScanStatuses(rosterStatuses(*meta))
 		if !terminalScanStatus(agent.Status) && idle {
 			agent.Status = "failed" // No agent was ever given the scan.
-		}
-	}
-	if status := enabledScanStatus(scan, agent.Status); terminalScanStatus(status) {
-		scan.Status = status
-		if scan.EndTime == "" {
-			scan.EndTime = stamp
 		}
 	}
 	return true

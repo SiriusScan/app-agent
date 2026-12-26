@@ -276,6 +276,135 @@ func TestSupervisorCancels(t *testing.T) {
 	}
 }
 
+func TestSupervisorKeepsFinishedPartsOnCancel(t *testing.T) {
+	for _, finished := range []string{"completed", "failed"} {
+		t.Run(finished, func(t *testing.T) {
+			f := newSupervisorFixture(t, finished, "gone", "192.0.2.2")
+			testMerge(t, f.state, "192.0.2.2", 0)
+			f.state.editScan(t, "cancelling", finished)
+			f.advance(5 * time.Second)
+			scan, rows := f.scan()
+			if scan.SubScans["agent"].Status != finished || scan.SubScans["network"].Status != finished {
+				t.Fatalf("finished part changed: %+v", scan.SubScans)
+			}
+			if scan.Status != "cancelled" || rows["gone"].Status != "cancelled" || rows["192.0.2.2"].Status != "completed" {
+				t.Fatalf("scan %s, rows %+v", scan.Status, rows)
+			}
+		})
+	}
+}
+
+func TestSupervisorFailsNetworkPartThatNeverStarts(t *testing.T) {
+	newFixture := func(t *testing.T) *supervisorFixture {
+		f := newSupervisorFixture(t, "pending", "192.0.2.2")
+		f.connect("192.0.2.2", "scan-a")
+		return f
+	}
+	setNetwork := func(f *supervisorFixture, change func(*goapistore.SubScan)) {
+		f.edit(func(scan *goapistore.ScanResult, _ *AgentSubScanMetadata) {
+			network := scan.SubScans["network"]
+			change(&network)
+			scan.SubScans["network"] = network
+		})
+	}
+	expectNetwork := func(f *supervisorFixture, scanStatus, networkStatus string) {
+		f.t.Helper()
+		if scan, _ := f.scan(); scan.Status != scanStatus || scan.SubScans["network"].Status != networkStatus {
+			f.t.Fatalf("scan %s, network %s", scan.Status, scan.SubScans["network"].Status)
+		}
+	}
+
+	t.Run("agents already finished", func(t *testing.T) {
+		f := newFixture(t)
+		setNetwork(f, func(n *goapistore.SubScan) { n.Metadata = json.RawMessage(`{"future":1}`) })
+		testMerge(t, f.state, "192.0.2.2", 0)
+		f.advance(5 * time.Minute) // The first check starts the clock.
+		expectNetwork(f, "running", "pending")
+		f.advance(5 * time.Second)
+		expectNetwork(f, "failed", "failed")
+		scan, rows := f.scan()
+		if scan.EndTime == "" || scan.SubScans["agent"].Status != "completed" || rows["192.0.2.2"].Status != "completed" ||
+			len(scan.Hosts) != 1 || len(scan.Vulnerabilities) != 1 {
+			t.Fatalf("agent results changed: %+v", scan)
+		}
+		var metadata map[string]any
+		_ = json.Unmarshal(scan.SubScans["network"].Metadata, &metadata)
+		if metadata["submission_error"] != "not_started" || metadata["future"] != float64(1) {
+			t.Fatalf("network metadata %v", metadata)
+		}
+	})
+	t.Run("agent still works", func(t *testing.T) {
+		f := newFixture(t)
+		f.advance(6 * time.Minute)
+		expectNetwork(f, "running", "failed")
+		if testMerge(t, f.state, "192.0.2.2", 0) == nil {
+			t.Fatal("agent result refused")
+		}
+		expectNetwork(f, "failed", "failed")
+		if scan, _ := f.scan(); scan.SubScans["agent"].Status != "completed" || len(scan.Vulnerabilities) != 1 {
+			t.Fatalf("agent result lost: %+v", scan)
+		}
+	})
+	t.Run("cancelled before it started", func(t *testing.T) {
+		f := newFixture(t)
+		f.state.editScan(t, "cancelling", "")
+		f.advance(6 * time.Minute)
+		expectNetwork(f, "cancelled", "failed")
+	})
+	t.Run("started in time", func(t *testing.T) {
+		f := newFixture(t)
+		f.advance(4 * time.Minute)
+		setNetwork(f, func(n *goapistore.SubScan) { n.Status = "running" })
+		f.advance(time.Hour)
+		expectNetwork(f, "running", "running")
+	})
+	t.Run("starts while the failure is written", func(t *testing.T) {
+		f := newFixture(t)
+		f.advance(5 * time.Minute)
+		f.state.beforeCAS = func(state *fakeScanStateStore, key string) {
+			state.beforeCAS = nil
+			scan := decodeTestScan(t, state.values[key])
+			network := scan.SubScans["network"]
+			network.Status = "running"
+			scan.SubScans["network"] = network
+			state.values[key] = encodeTestScan(t, scan)
+		}
+		f.advance(5 * time.Second)
+		if f.state.beforeCAS != nil {
+			t.Fatal("no write was tried")
+		}
+		expectNetwork(f, "running", "running")
+	})
+	t.Run("new scan has its own clock", func(t *testing.T) {
+		f := newFixture(t)
+		f.advance(4 * time.Minute)
+		f.edit(func(scan *goapistore.ScanResult, _ *AgentSubScanMetadata) { scan.ID = "scan-b" })
+		f.connect("192.0.2.2", "scan-b")
+		f.advance(4 * time.Minute)
+		expectNetwork(f, "running", "pending")
+	})
+	t.Run("valkey outage restarts the clock", func(t *testing.T) {
+		f := newFixture(t)
+		f.advance(4 * time.Minute)
+		f.state.readErr = errors.New("synthetic outage")
+		f.advance(5 * time.Second)
+		f.state.readErr = nil
+		f.advance(4 * time.Minute)
+		expectNetwork(f, "running", "pending")
+	})
+	t.Run("network-only scan", func(t *testing.T) {
+		f := newSupervisorFixture(t, "pending")
+		scan := decodeTestScan(t, f.state.values["currentScan"])
+		delete(scan.SubScans, "agent")
+		before := encodeTestScan(t, scan)
+		f.state.values["currentScan"] = before
+		f.advance(time.Hour)
+		if f.state.value("currentScan") != before {
+			t.Fatal("scan without agents was changed")
+		}
+	})
+}
+
 func TestSupervisorStopsWorkOnReplacedOrResetScan(t *testing.T) {
 	f := newSupervisorFixture(t, "completed", "web-01")
 	stream := f.connect("web-01", "scan-a", "scan-old")

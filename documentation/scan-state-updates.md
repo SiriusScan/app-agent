@@ -51,7 +51,8 @@ The agent server checks `currentScan` every 5 seconds.
 | --- | --- | --- |
 | The agent is not connected, or is connected but no longer has the scan | 90 seconds without a break (`AGENT_SCAN_DISCONNECT_GRACE`, 10s to 1h) | agent `failed` |
 | The agent still works on the scan | 6 hours after `started_at`, or after the server first saw the row (`AGENT_SCAN_MAX_DURATION`, 1m to 168h) | agent `failed` |
-| The scan or its agent part is `cancelling`, or the scan ended while agents were unfinished | next check | unfinished agents and the agent part `cancelled` |
+| The network part of a scan with agents is still `pending`, for example because the browser closed before the UI sent it, or the message was lost | 5 minutes without a break | network part `failed` with `metadata.submission_error` = `not_started`; agent results stay, and the scan ends once the agents have finished |
+| The scan or its agent part is `cancelling`, or the scan ended while agents were unfinished | next check | unfinished agents `cancelled`, and the agent part too unless it already has a final status |
 | The agent part is open but no agent has work left, for example because the browser closed while an older UI was dispatching | same as the disconnect grace period | settled from its rows, or `failed` when no agent was given the scan |
 
 Both settings are Go durations such as `2m`. The server ignores an unusable value,
@@ -62,6 +63,12 @@ So a scan whose agents are gone ends at most 95 seconds after the server notices
 A lost network connection is noticed within 50 seconds by gRPC keepalive. After a
 server restart or a Valkey outage the 90 seconds start again, because agents
 could not sign in before.
+
+The 5 minutes for the network part start when the server first sees it `pending`, and
+start again for a new scan and after a server restart or a Valkey outage. The status is checked again in the
+same compare-and-set, so a scanner that starts in time wins. The scanner must not
+set a network part with a final status back to `running`. Scans without an agent
+part are never changed.
 
 Each agent row gets a reason in `error`. The first final status of an agent stays:
 a result that arrives later is acknowledged and ignored. Hosts and findings that
