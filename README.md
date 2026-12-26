@@ -13,6 +13,7 @@ A template-based vulnerability detection agent for the Sirius scanning platform.
 - **Cross-Platform**: Supports Linux, macOS, and Windows (amd64 and arm64)
 - **Standalone Mode**: Run locally without server connectivity for rapid development and testing
 - **Server Integration**: Connects to Sirius server via gRPC for centralized management
+- **Automatic Reconnect**: Survives server restarts and network outages without losing running work
 - **Template Repository**: Automatic template synchronization with versioning and integrity checks
 
 ## Installation
@@ -78,6 +79,10 @@ SERVER_ADDRESS=localhost:50051 AGENT_ID=agent-001 ./sirius-agent
 # 4) Optional: explicit server command
 ./sirius-agent server --address localhost:50051 --agent-id agent-001
 ```
+
+The agent keeps running and reconnects by itself when the server goes away. See
+[When the agent loses its server](documentation/agent-reconnect.md) for timing, log
+messages and how to enroll an agent again.
 
 ## Project Structure
 
@@ -196,7 +201,7 @@ and the parser's detection defaults. Template paths are relative to
 | `SIRIUS_API_KEY`     | Service API key used to submit scan results to Sirius API (`X-API-Key`)       | _(required for API submit)_   |
 | `POWERSHELL_PATH`    | PowerShell path override                                                       | auto-detect                   |
 | `ENABLE_SCRIPTING`   | Enable script execution                                                        | `true`                        |
-| `AGENT_AUTH_TOKEN`   | Persisted auth token value                                                     | empty                         |
+| `AGENT_AUTH_TOKEN`   | Auth token; takes precedence over the token file and is read only at startup   | empty                         |
 | `AGENT_TOKEN_FILE`   | Token file location                                                            | `/data/.sirius-agent-token`*  |
 | `AGENT_TEMPLATE_SYNC_INTERVAL` | Server periodic template repository sync interval (Go duration; `0` disables) | `1h`                          |
 | `AGENT_TEMPLATE_AUTO_SYNC` | Server toggle for periodic template repository sync (`false` disables for air-gapped installs; startup sync is unchanged) | `true`                        |
@@ -238,6 +243,7 @@ goreleaser build --snapshot --clean
 ## Documentation
 
 - [Template Architect Guide](documentation/README.template-architect-guide.md) - How to write detection templates
+- [When the agent loses its server](documentation/agent-reconnect.md) - Reconnecting, log messages and re-enrollment
 - [Agent Commands Reference](documentation/AGENT-COMMANDS-REFERENCE.md) - CLI command documentation
 - [Risk Scoring](documentation/RISK-SCORING.md) - Vulnerability severity and scoring
 - [PRD](documentation/agent_template_system_PRD.md) - Product requirements document
