@@ -210,3 +210,11 @@ func TestHostIsGuessedOnlyWhenDNSAnswered(t *testing.T) {
 		})
 	}
 }
+
+func TestServerFailureForShortNameMeansUnknown(t *testing.T) {
+	failure := &net.DNSError{Err: "server misbehaving", IsTemporary: true}
+	timeout := &net.DNSError{Err: "i/o timeout", IsTimeout: true}
+	if !nameUnknown("web-01", failure) || nameUnknown("web-01.example.test", failure) || nameUnknown("web-01", timeout) {
+		t.Fatal("wrong reading of a DNS error")
+	}
+}

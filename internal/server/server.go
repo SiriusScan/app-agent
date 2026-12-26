@@ -1495,6 +1495,17 @@ type agentLookup struct {
 	uncertain bool
 }
 
+// nameUnknown tells "there is no such name" from "DNS gave no answer". Many
+// resolvers, such as systemd-resolved, report a server failure for every name
+// without a dot that they do not know, so for those it means the same.
+func nameUnknown(name string, err error) bool {
+	var dnsErr *net.DNSError
+	if !errors.As(err, &dnsErr) || dnsErr.IsTimeout {
+		return false
+	}
+	return dnsErr.IsNotFound || !strings.Contains(name, ".")
+}
+
 // agentAddresses resolves the agent's names when only DNS can match it to a scan
 // target. It must run before the scan is updated: a slow lookup between read and
 // write would make the update lose to other writers.
@@ -1538,8 +1549,7 @@ func (s *Server) agentAddresses(ctx context.Context, kv scanStateStore, agentID,
 		go func() {
 			defer lookups.Done()
 			addresses, err := lookup(ctx, name)
-			var dnsErr *net.DNSError
-			failed[i] = err != nil && !(errors.As(err, &dnsErr) && dnsErr.IsNotFound)
+			failed[i] = err != nil && !nameUnknown(name, err)
 			found[i] = addresses
 		}()
 	}

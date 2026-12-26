@@ -126,6 +126,9 @@ func sessionTestServer(scan string) (*Server, *fakeResponseStore, *fakeScanState
 	}
 	srv.responseStore, srv.scanState, srv.commandReplyPublisher = responses, state, replies.publish
 	srv.resultRetryDelay = 5 * time.Millisecond
+	srv.lookupHost = func(context.Context, string) ([]string, error) { // no real DNS in tests
+		return nil, &net.DNSError{Err: "no such host", IsNotFound: true}
+	}
 	return srv, responses, state, replies
 }
 
@@ -889,7 +892,7 @@ func TestStreamsOfOneConnectionPushOutTheirOwn(t *testing.T) {
 }
 
 func TestFindingsWithoutHostWaitForDNSAndThenFail(t *testing.T) {
-	silence := &net.DNSError{Err: "server misbehaving", IsTemporary: true}
+	silence := &net.DNSError{Err: "i/o timeout", IsTimeout: true}
 	unknown := &net.DNSError{Err: "no such host", IsNotFound: true}
 	const output = `{"summary":{"host":"web-01"},"results":[{"template_id":"CVE-1","matched":true}]}`
 	for _, tc := range []struct {
