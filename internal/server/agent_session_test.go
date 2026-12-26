@@ -31,6 +31,7 @@ type scriptedStream struct {
 	ctx      context.Context
 	incoming chan *pb.AgentMessage
 	frames   chan *pb.ServerMessage
+	onSend   func(*pb.ServerMessage)
 }
 
 func (s *scriptedStream) Context() context.Context { return s.ctx }
@@ -46,6 +47,9 @@ func (s *scriptedStream) Recv() (*pb.AgentMessage, error) {
 	}
 }
 func (s *scriptedStream) Send(msg *pb.ServerMessage) error {
+	if s.onSend != nil {
+		s.onSend(msg)
+	}
 	s.frames <- msg
 	return nil
 }
@@ -403,6 +407,65 @@ func TestPendingCommandsAreBounded(t *testing.T) {
 	}
 	if len(srv.commands) != maxCommandHistory {
 		t.Fatalf("history holds %d commands", len(srv.commands))
+	}
+}
+
+func TestStalledSendEndsConnectionWithUnknownOutcome(t *testing.T) {
+	srv, responses, state, replies := sessionTestServer(testScan(t, "completed", "fixture"))
+	srv.agentNotifyTimeout = 50 * time.Millisecond
+	stream, done := connect(t, srv)
+	started, release := make(chan struct{}), make(chan struct{})
+	stream.onSend = func(*pb.ServerMessage) {
+		close(started)
+		<-release
+	}
+	defer close(release)
+	queueCommand(t, srv, scanCommand, "stalled")
+	awaitTestValue(t, started)
+
+	reply := commandReplies(t, replies)["stalled"]
+	if reply.Success || !reply.OutcomeUnknown || reply.CommandID != "fixture:stalled" || !strings.Contains(reply.Error, "may still have run") {
+		t.Fatalf("reply %+v", reply)
+	}
+	if strings.Contains(reply.Error, "not connected") {
+		t.Fatalf("the UI would send this command again: %q", reply.Error)
+	}
+	if err := awaitTestValue(t, done); status.Code(err) != codes.Unavailable {
+		t.Fatalf("got %v, want Unavailable", err)
+	}
+	if srv.agentConnection("fixture") != nil {
+		t.Fatal("stalled connection is still in use")
+	}
+
+	// The agent did receive it. Its result counts after it reconnects.
+	second, _ := connect(t, srv, "scan-a")
+	second.result(&pb.CommandResult{Command: scanCommand, Output: scanOutput, CommandId: reply.CommandID})
+	awaitTestValue(t, second.frames)
+	if responses.output("cmd:response:fixture:fixture:stalled") != scanOutput {
+		t.Fatal("output was not stored")
+	}
+	if scan := decodeTestScan(t, state.value("currentScan")); scan.Status != "completed" {
+		t.Fatalf("scan %s", scan.Status)
+	}
+}
+
+func TestCommandThatNeverStartedIsAPlainFailure(t *testing.T) {
+	srv, _, _, replies := sessionTestServer("")
+	srv.agentNotifyTimeout = 30 * time.Millisecond
+	stream, _ := connect(t, srv)
+	conn := srv.agentConnection("fixture")
+	conn.sendSlot <- struct{}{} // Another message is being sent.
+	queueCommand(t, srv, "whoami", "waiting")
+	<-conn.sendSlot
+	if reply := commandReplies(t, replies)["waiting"]; reply.Success || reply.OutcomeUnknown || reply.Error == "" {
+		t.Fatalf("reply %+v", reply)
+	}
+	if srv.agentConnection("fixture") != conn || conn.ctx.Err() != nil {
+		t.Fatal("connection ended although nothing was sent")
+	}
+	queueCommand(t, srv, "whoami", "next")
+	if got := awaitTestValue(t, stream.frames).Id; got != "fixture:next" {
+		t.Fatalf("agent received %q", got)
 	}
 }
 

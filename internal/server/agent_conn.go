@@ -34,7 +34,12 @@ const (
 	cancelRepeatInterval = 30 * time.Second
 )
 
-var errTooManyPending = errors.New("agent has too many unanswered commands")
+var (
+	errTooManyPending = errors.New("agent has too many unanswered commands")
+	// errSendOutcomeUnknown means that the caller stopped waiting for a send that
+	// had started, so the agent may have received the message.
+	errSendOutcomeUnknown = errors.New("the agent may have received the message")
+)
 
 // streamError carries the gRPC status an agent receives. The cause may contain
 // internal details, so it is only available to the server.
@@ -291,7 +296,8 @@ func (s *Server) agentConnection(agentID string) *agentConn {
 	return s.agents[agentID]
 }
 
-// sendCommand sends a command and remembers it until its result arrives.
+// sendCommand sends a command and remembers it until its result arrives, also
+// when it is unknown whether the agent received it.
 func (s *Server) sendCommand(ctx context.Context, agentID string, conn *agentConn, cmd *pendingCommand) error {
 	msg := commandMessage(cmd)
 	return s.sendWithSlot(ctx, conn, func() error {

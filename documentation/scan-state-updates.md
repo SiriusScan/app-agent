@@ -52,6 +52,15 @@ saved at the same time. At a limit the server stops reading from the connection
 until there is room. Nothing is lost and the connection stays open, but the
 agent's next heartbeats wait as well. A scan whose result waits counts as active.
 
+## Sending commands
+
+The server waits up to 10 seconds to send a command. If the send had not started by
+then, the agent never got the command and the reply is an ordinary failure. If it
+had started, nobody can tell whether the agent got it. The server then ends the
+connection and replies with `"success": false` and `"outcomeUnknown": true`. A
+requester must not say that the command did not run, and must not repeat it by
+itself. If the agent did run it, its result is accepted after it reconnects.
+
 ## New connections
 
 An agent has 10 seconds to send its first message, and at most 32 connections may

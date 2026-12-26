@@ -50,7 +50,7 @@ type CommandStatus struct {
 	ID           string
 	AgentID      string
 	Command      string
-	Status       string // "pending", "sent", "completed", "failed"
+	Status       string // "pending", "sent", "unknown", "completed", "failed"
 	StartTime    time.Time
 	CompleteTime time.Time
 	Result       *pb.CommandResult
@@ -82,6 +82,9 @@ type CommandResponse struct {
 	Message string `json:"message,omitempty"` // Generic message
 	// CommandID names the stored output of an accepted command.
 	CommandID string `json:"commandId,omitempty"`
+	// OutcomeUnknown says that the agent may have received the command although
+	// Success is false.
+	OutcomeUnknown bool `json:"outcomeUnknown,omitempty"`
 }
 
 // Agent structure (assuming basic details)
@@ -709,6 +712,13 @@ func (s *Server) handleExecuteCommand(cmd CommandMessage) {
 		s.replyToCommand(cmd, CommandResponse{Success: false, Error: "Agent " + targetAgentID + " has too many unanswered commands. Try again later.", CommandID: commandID})
 		return
 	}
+	if errors.Is(err, errSendOutcomeUnknown) {
+		s.logger.Error("Agent may have received a command", zap.String("agentId", targetAgentID), zap.String("commandId", commandID), zap.Error(err))
+		s.unregisterAgent(targetAgentID, conn)
+		s.replyToCommand(cmd, CommandResponse{Success: false, OutcomeUnknown: true, CommandID: commandID,
+			Error: "Agent " + targetAgentID + " stopped responding. The command may still have run. Check the agent before you send it again."})
+		return
+	}
 	if err != nil {
 		s.logger.Error("Failed to send command to agent stream", zap.String("agentId", targetAgentID), zap.Error(err))
 		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
@@ -1138,7 +1148,8 @@ func (s *Server) effectiveNotifyTimeout() time.Duration {
 }
 
 // sendOnStream acquires the stream's send slot before starting a send. A
-// cancelled caller leaves an in-flight Send holding the slot until it returns.
+// cancelled caller leaves an in-flight Send holding the slot until it returns,
+// and gets errSendOutcomeUnknown. A send that takes too long ends the connection.
 func (s *Server) sendOnStream(ctx context.Context, conn *agentConn, msg *pb.ServerMessage) error {
 	return s.sendWithSlot(ctx, conn, func() error { return conn.stream.Send(msg) })
 }
@@ -1160,32 +1171,48 @@ func (s *Server) sendWithSlot(ctx context.Context, conn *agentConn, send func() 
 		return s.syncCtx.Err()
 	}
 
+	// Cancellation may race with slot acquisition.
+	for _, err := range []error{ctx.Err(), streamCtx.Err(), s.stopErr()} {
+		if err != nil {
+			<-conn.sendSlot
+			return err
+		}
+	}
+
 	sendResult := make(chan error, 1)
 	go func() {
 		defer func() { <-conn.sendSlot }()
-		// Cancellation may race with slot acquisition or goroutine startup.
-		select {
-		case <-ctx.Done():
-			sendResult <- ctx.Err()
-		case <-streamCtx.Done():
-			sendResult <- streamCtx.Err()
-		case <-serverDone:
-			sendResult <- s.syncCtx.Err()
-		default:
-			sendResult <- send()
-		}
+		sendResult <- send()
 	}()
 
+	var cause error
 	select {
 	case err := <-sendResult:
 		return err
 	case <-ctx.Done():
-		return ctx.Err()
+		cause = ctx.Err()
 	case <-streamCtx.Done():
-		return streamCtx.Err()
+		cause = streamCtx.Err()
 	case <-serverDone:
-		return s.syncCtx.Err()
+		cause = s.syncCtx.Err()
 	}
+	select {
+	case err := <-sendResult:
+		return err
+	default:
+	}
+	if errors.Is(cause, context.DeadlineExceeded) {
+		// The agent does not read. Nothing else can be sent until this send returns.
+		conn.end(&streamError{code: codes.Unavailable, reason: "the server could not send on this connection in time", cause: cause})
+	}
+	return fmt.Errorf("%w: %w", errSendOutcomeUnknown, cause)
+}
+
+func (s *Server) stopErr() error {
+	if s.syncCtx == nil {
+		return nil
+	}
+	return s.syncCtx.Err()
 }
 
 // SendCommandToAgent sends a command to a specific agent
@@ -1247,8 +1274,13 @@ func (s *Server) SendCommandToAgentContext(ctx context.Context, agentID, command
 
 		// Update command status
 		s.commandsMutex.Lock()
-		cmdStatus.Status = "failed"
-		cmdStatus.Error = sendErr
+		if errors.Is(sendErr, errSendOutcomeUnknown) {
+			if cmdStatus.Status == "pending" { // The result may already be here.
+				cmdStatus.Status, cmdStatus.Error = "unknown", sendErr
+			}
+		} else {
+			cmdStatus.Status, cmdStatus.Error = "failed", sendErr
+		}
 		s.commandsMutex.Unlock()
 
 		return fmt.Errorf("failed to send command: %w", sendErr)
