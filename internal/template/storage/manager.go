@@ -70,12 +70,21 @@ func (m *Manager) SetEmbeddedFS(fs embed.FS) {
 // Precedence order: custom > server > builtin
 // Templates with the same ID from higher precedence sources override lower ones.
 func (m *Manager) DiscoverTemplates(ctx context.Context) ([]*types.Template, error) {
+	templates, _ := m.DiscoverTemplatesWithErrors(ctx)
+	return templates, nil
+}
+
+// DiscoverTemplatesWithErrors does the same and also returns why a template file
+// is missing from the list: it did not load, or another file has the same ID.
+func (m *Manager) DiscoverTemplatesWithErrors(ctx context.Context) ([]*types.Template, []error) {
+	var loadErrors []error
 	templates := make(map[string]*types.Template) // key: template ID
 
 	// 1. Load built-in templates (lowest priority)
 	builtins, err := m.loadBuiltinTemplates(ctx)
 	if err != nil {
 		m.logger.Debug("Failed to load built-in templates", zap.Error(err))
+		loadErrors = append(loadErrors, err)
 	}
 	for _, t := range builtins {
 		templates[t.ID] = t
@@ -90,6 +99,7 @@ func (m *Manager) DiscoverTemplates(ctx context.Context) ([]*types.Template, err
 	if len(serverErrors) > 0 {
 		m.logger.Debug("Errors loading server templates",
 			zap.Int("error_count", len(serverErrors)))
+		loadErrors = append(loadErrors, serverErrors...)
 	}
 	for _, t := range serverTemplates {
 		if existing, exists := templates[t.ID]; exists {
@@ -97,6 +107,7 @@ func (m *Manager) DiscoverTemplates(ctx context.Context) ([]*types.Template, err
 				zap.String("id", t.ID),
 				zap.String("name", t.Info.Name),
 				zap.String("previous_source", existing.FilePath))
+			loadErrors = append(loadErrors, hiddenError(existing, t))
 		}
 		templates[t.ID] = t
 	}
@@ -107,6 +118,7 @@ func (m *Manager) DiscoverTemplates(ctx context.Context) ([]*types.Template, err
 	if len(customErrors) > 0 {
 		m.logger.Debug("Errors loading custom templates",
 			zap.Int("error_count", len(customErrors)))
+		loadErrors = append(loadErrors, customErrors...)
 	}
 	for _, t := range customTemplates {
 		if existing, exists := templates[t.ID]; exists {
@@ -114,6 +126,7 @@ func (m *Manager) DiscoverTemplates(ctx context.Context) ([]*types.Template, err
 				zap.String("id", t.ID),
 				zap.String("name", t.Info.Name),
 				zap.String("previous_source", existing.FilePath))
+			loadErrors = append(loadErrors, hiddenError(existing, t))
 		}
 		templates[t.ID] = t
 	}
@@ -130,7 +143,11 @@ func (m *Manager) DiscoverTemplates(ctx context.Context) ([]*types.Template, err
 		zap.Int("server", len(serverTemplates)),
 		zap.Int("custom", len(customTemplates)))
 
-	return result, nil
+	return result, loadErrors
+}
+
+func hiddenError(hidden, by *types.Template) error {
+	return fmt.Errorf("template %q from %s is hidden by %s", hidden.ID, hidden.FilePath, by.FilePath)
 }
 
 // GetTemplate retrieves a specific template by ID

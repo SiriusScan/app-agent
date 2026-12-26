@@ -42,6 +42,16 @@ type CacheManifest struct {
 	ServerURL  string                        `json:"server_url"`
 	Templates  map[string]*CacheTemplateInfo `json:"templates"`
 	Statistics CacheStatistics               `json:"statistics"`
+
+	// ServerManifest is the last list the server sent, as received. Templates and
+	// Statistics follow what arrived and was stored here.
+	ServerManifest *ServerManifest `json:"server_manifest,omitempty"`
+}
+
+// ServerManifest says which templates the server has
+type ServerManifest struct {
+	Checksums      map[string]string `json:"checksums"` // by template ID
+	TotalTemplates int               `json:"total_templates"`
 }
 
 // CacheTemplateInfo represents template information in the cache
@@ -181,6 +191,14 @@ func (asm *AgentSyncManager) HandleManifestUpdate(ctx context.Context, manifest 
 	localManifest.Statistics.TotalTemplates = int(manifest.Statistics.TotalTemplates)
 	localManifest.Statistics.StandardTemplates = int(manifest.Statistics.StandardTemplates)
 	localManifest.Statistics.CustomTemplates = int(manifest.Statistics.CustomTemplates)
+	checksums := make(map[string]string, len(manifest.Templates))
+	for id, template := range manifest.Templates {
+		checksums[id] = template.GetChecksum()
+	}
+	localManifest.ServerManifest = &ServerManifest{
+		Checksums:      checksums,
+		TotalTemplates: int(manifest.Statistics.TotalTemplates),
+	}
 
 	// Save updated manifest
 	if err := asm.saveCacheManifest(localManifest); err != nil {
@@ -397,8 +415,27 @@ func (asm *AgentSyncManager) GetCacheStatus() (*CacheManifest, error) {
 	return asm.loadCacheManifest()
 }
 
+// ServerTemplateChecksums returns the checksum of each template in the server's
+// last manifest, by ID. It is empty if there is no manifest, or if that was
+// empty or did not list all templates.
+func ServerTemplateChecksums() map[string]string {
+	manifest, err := readCacheManifest()
+	if err != nil || manifest.ServerManifest == nil {
+		return nil
+	}
+	server := manifest.ServerManifest
+	if len(server.Checksums) != server.TotalTemplates {
+		return nil
+	}
+	return server.Checksums
+}
+
 // loadCacheManifest loads the local cache manifest
 func (asm *AgentSyncManager) loadCacheManifest() (*CacheManifest, error) {
+	return readCacheManifest()
+}
+
+func readCacheManifest() (*CacheManifest, error) {
 	manifestPath := GetCacheManifestPath()
 
 	data, err := os.ReadFile(manifestPath)

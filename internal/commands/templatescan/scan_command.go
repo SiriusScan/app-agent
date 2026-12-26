@@ -3,6 +3,7 @@ package templatescan
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	_ "github.com/SiriusScan/app-agent/internal/modules/filehash"    // Register module
 	_ "github.com/SiriusScan/app-agent/internal/modules/filesearch"  // Register module
 	"github.com/SiriusScan/app-agent/internal/output"
+	templateagent "github.com/SiriusScan/app-agent/internal/template/agent"
 	"github.com/SiriusScan/app-agent/internal/template/executor"
 	"github.com/SiriusScan/app-agent/internal/template/fingerprint"
 	"github.com/SiriusScan/app-agent/internal/template/parser"
@@ -55,6 +57,7 @@ func (c *ScanCommand) Execute(ctx context.Context, agentInfo commands.AgentInfo,
 	// Discover templates
 	var templates []*types.Template
 	var discoveryErrors []error
+	everyTemplate := false
 
 	if config.TemplateID != "" {
 		template, err := loadTemplateByID(ctx, agentInfo.Logger, config.TemplateID)
@@ -109,10 +112,9 @@ func (c *ScanCommand) Execute(ctx context.Context, agentInfo commands.AgentInfo,
 			return "", fmt.Errorf("failed to initialize template manager: %w", err)
 		}
 
-		templates, err = manager.DiscoverTemplates(ctx)
-		if err != nil {
-			return "", fmt.Errorf("failed to discover templates: %w", err)
-		}
+		var loadErrors []error
+		templates, loadErrors = manager.DiscoverTemplatesWithErrors(ctx)
+		everyTemplate = len(loadErrors) == 0 && hasServerTemplates(manager.GetStoragePath(), templates)
 
 		if len(templates) == 0 {
 			return "", fmt.Errorf("no templates available. Try installing templates in %s or use --directory", manager.GetStoragePath())
@@ -138,13 +140,24 @@ func (c *ScanCommand) Execute(ctx context.Context, agentInfo commands.AgentInfo,
 		zap.Int("workers", config.Workers))
 
 	results, execErrors := executor.ExecuteTemplatesParallelWithConfig(templates, poolConfig)
-	executionTime := time.Since(startTime)
+	completedTime := time.Now()
+	executionTime := completedTime.Sub(startTime)
 
-	// Submit to REST API if enabled and we have matched results (standalone / DB persistence).
+	run := reporting.ScanRun{
+		Templates:     templates,
+		Results:       results,
+		StartedAt:     startTime,
+		CompletedAt:   completedTime,
+		Cancelled:     ctx.Err() != nil,
+		Partial:       config.TemplateID != "" || config.TemplatePath != "" || config.Directory != "" || config.TemplateFilter != "",
+		EveryTemplate: everyTemplate,
+	}
+
+	// Submit to REST API if enabled and we have matched or clean results (standalone / DB persistence).
 	// Coordinated scans (ScanID set): engine merge via agent server is authoritative; missing API key is OK.
-	if shouldSubmitToAPI(agentInfo, results, config.ScanID) {
+	if shouldSubmitToAPI(agentInfo, run, config.ScanID) {
 		agentInfo.Logger.Info("Submitting template results to REST API")
-		go submitTemplateResultsToAPI(ctx, agentInfo, results, executionTime)
+		go submitTemplateResultsToAPI(ctx, agentInfo, run, executionTime)
 	}
 
 	// Build output using the output package
@@ -171,6 +184,27 @@ func (c *ScanCommand) Execute(ctx context.Context, agentInfo commands.AgentInfo,
 	}
 
 	return outputStr, nil
+}
+
+// hasServerTemplates reports whether templates holds every template in the
+// server's last manifest, with the same content. Unknown is false, also when
+// baseDir is not the folder the sync writes to.
+func hasServerTemplates(baseDir string, templates []*types.Template) bool {
+	checksums := templateagent.ServerTemplateChecksums()
+	if len(checksums) == 0 || filepath.Clean(baseDir) != filepath.Clean(templateagent.GetAgentTemplateCacheDir()) {
+		return false
+	}
+
+	loaded := make(map[string]string, len(templates))
+	for _, template := range templates {
+		loaded[template.ID] = template.Checksum
+	}
+	for id, checksum := range checksums {
+		if checksum == "" || loaded[id] != checksum {
+			return false
+		}
+	}
+	return true
 }
 
 // loadTemplateByID uses the same source precedence as normal discovery, but
@@ -278,7 +312,7 @@ func (c *ScanCommand) parseArgs(args string) (*ScanConfig, error) {
 				return nil, fmt.Errorf("--templates requires a value")
 			}
 			i++
-			// Template filter: comma-separated template names (not used in config yet, reserved for future)
+			config.TemplateFilter = parts[i]
 
 		default:
 			// Check for --key=value format
@@ -305,7 +339,7 @@ func (c *ScanCommand) parseArgs(args string) (*ScanConfig, error) {
 				}
 				config.TimeoutSeconds = t
 			} else if strings.HasPrefix(parts[i], "--templates=") {
-				// Template filter: comma-separated template names (reserved for future)
+				config.TemplateFilter = strings.TrimPrefix(parts[i], "--templates=")
 			} else {
 				return nil, fmt.Errorf("unknown argument: %s", parts[i])
 			}
@@ -351,6 +385,7 @@ type ScanConfig struct {
 	TemplateID     string // Exact template ID resolved through the storage manager
 	Directory      string
 	TemplatePath   string
+	TemplateFilter string // Comma-separated names. Not applied yet, but the run counts as partial
 	Workers        int
 	TimeoutSeconds int
 	Format         string
@@ -360,7 +395,7 @@ type ScanConfig struct {
 // shouldSubmitToAPI checks if we should submit results to the REST API.
 // scanID non-empty means coordinated mode: structured results are merged by the app-agent server into Valkey;
 // REST submission is optional and should not warn about a missing service API key.
-func shouldSubmitToAPI(agentInfo commands.AgentInfo, results []*types.Result, scanID string) bool {
+func shouldSubmitToAPI(agentInfo commands.AgentInfo, run reporting.ScanRun, scanID string) bool {
 	// Don't submit if API client is not available
 	if agentInfo.APIClient == nil {
 		return false
@@ -386,13 +421,13 @@ func shouldSubmitToAPI(agentInfo commands.AgentInfo, results []*types.Result, sc
 	}
 
 	// Don't submit if no results
-	if len(results) == 0 {
+	if len(run.Results) == 0 {
 		return false
 	}
 
-	// Only submit if at least one template matched
-	for _, result := range results {
-		if result != nil && result.Matched {
+	// Only submit if at least one template matched, or is clean in a complete run
+	for _, result := range run.Results {
+		if result != nil && (result.Matched || result.Clean && run.Complete()) {
 			return true
 		}
 	}
@@ -405,10 +440,11 @@ func shouldSubmitToAPI(agentInfo commands.AgentInfo, results []*types.Result, sc
 func submitTemplateResultsToAPI(
 	ctx context.Context,
 	agentInfo commands.AgentInfo,
-	results []*types.Result,
+	run reporting.ScanRun,
 	executionTime time.Duration,
 ) {
 	startTime := time.Now()
+	results := run.Results
 
 	// 1. Collect host fingerprint
 	fp, err := fingerprint.CollectBasicFingerprint(ctx, agentInfo.Config)
@@ -454,7 +490,12 @@ func submitTemplateResultsToAPI(
 	}
 
 	// 3. Convert template results to vulnerabilities
-	vulns := reporting.ConvertTemplateResultsToVulnerabilities(results)
+	hostID := reporting.HostID(fp)
+	checkContext := reporting.CheckContext(hostID)
+	if checkContext == "" {
+		agentInfo.Logger.Warn("Host, user or machine ID is unknown, so this report resolves no findings")
+	}
+	vulns := reporting.ConvertTemplateResultsToVulnerabilities(results, checkContext)
 	agentInfo.Logger.Debug("Converted template results to vulnerabilities",
 		zap.Int("vulnerability_count", len(vulns)))
 
@@ -495,15 +536,18 @@ func submitTemplateResultsToAPI(
 	// 7. Submit to API with enhanced data
 	apiCtx := context.Background() // Use background context for async call
 
+	var coverageAnswer reporting.CoverageAnswer
+
 	// Use enhanced API if we have JSONB data to send
 	if len(softwareInventory) > 0 || len(agentMetadata) > 0 {
-		err = agentInfo.APIClient.UpdateHostRecordWithEnhancedData(
+		coverageAnswer, err = agentInfo.APIClient.UpdateHostRecordWithEnhancedData(
 			apiCtx,
 			agentInfo.Config.ApiBaseURL,
 			hostData,
 			softwareInventory,
 			nil, // systemFingerprint (not collected yet)
 			agentMetadata,
+			reporting.BuildCoverage(run, hostID, checkContext),
 		)
 	} else {
 		// Fallback to basic API
@@ -523,8 +567,13 @@ func submitTemplateResultsToAPI(
 			zap.Int("vulnerabilities", len(vulns)),
 			zap.Int("packages", len(packages)),
 			zap.Bool("enhanced_data", len(softwareInventory) > 0 || len(agentMetadata) > 0),
+			zap.String("coverage", coverageAnswer.Status),
 			zap.Duration("submission_time", submissionTime),
 			zap.String("host_id", agentInfo.Config.HostID),
 			zap.String("agent_id", agentInfo.Config.AgentID))
+		if coverageAnswer.Status == reporting.CoverageIgnored {
+			agentInfo.Logger.Warn("Coverage was ignored, so this report resolves no findings",
+				zap.String("reason", coverageAnswer.Reason))
+		}
 	}
 }

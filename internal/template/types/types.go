@@ -46,6 +46,9 @@ type Template struct {
 	// Metadata (set during parsing, not in YAML)
 	FilePath string    `json:"file_path,omitempty" yaml:"-"`
 	LoadedAt time.Time `json:"loaded_at,omitempty" yaml:"-"`
+
+	// Checksum is "sha256:<hex>" of the exact bytes that were parsed
+	Checksum string `json:"-" yaml:"-"`
 }
 
 // TemplateInfo contains metadata about the template
@@ -170,6 +173,12 @@ type Result struct {
 	// Matched indicates whether the template matched (vulnerability detected)
 	Matched bool `json:"matched"`
 
+	// Clean means every step that applies to this system saw the safe state
+	Clean bool `json:"clean,omitempty"`
+
+	// Revision is a fingerprint of what the template detects
+	Revision string `json:"revision,omitempty"`
+
 	// Confidence is a score from 0.0 to 1.0 indicating detection confidence
 	Confidence float64 `json:"confidence"`
 
@@ -196,6 +205,9 @@ type StepResult struct {
 
 	// Matched indicates whether this step matched
 	Matched bool `json:"matched"`
+
+	// Clean means the module saw the safe state in a complete evaluation
+	Clean bool `json:"clean,omitempty"`
 
 	// Evidence contains module-specific evidence data
 	Evidence map[string]interface{} `json:"evidence,omitempty"`

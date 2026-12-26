@@ -89,6 +89,12 @@ func (e *Executor) ExecuteTemplate(ctx context.Context, template *types.Template
 		vulnerabilityID = template.Info.CWE[0]
 	}
 
+	// Clean needs every applicable step to be clean, whatever the logic
+	clean := !matched && len(stepResults) > 0
+	for _, step := range stepResults {
+		clean = clean && step.Clean
+	}
+
 	// Build final result
 	result := &types.Result{
 		TemplateID:      template.ID,
@@ -104,6 +110,8 @@ func (e *Executor) ExecuteTemplate(ctx context.Context, template *types.Template
 		Tags:            template.Info.Tags,
 		Remediation:     template.Info.Remediation,
 		Matched:         matched,
+		Clean:           clean,
+		Revision:        revision(vulnerabilityID, template.Detection),
 		Confidence:      confidence,
 		Steps:           stepResults,
 		Errors:          executionErrors,
@@ -138,11 +146,11 @@ func (e *Executor) filterStepsByPlatform(steps []types.DetectionStep, currentPla
 }
 
 // executeStep executes a single detection step
-func (e *Executor) executeStep(ctx context.Context, step types.DetectionStep, index int) types.StepResult {
+func (e *Executor) executeStep(ctx context.Context, step types.DetectionStep, index int) (stepResult types.StepResult) {
 	startTime := time.Now()
 
 	// Create step result
-	stepResult := types.StepResult{
+	stepResult = types.StepResult{
 		Step:     index,
 		Type:     step.Type,
 		Matched:  false,
@@ -188,6 +196,7 @@ func (e *Executor) executeStep(ctx context.Context, step types.DetectionStep, in
 		if moduleResult.Error != "" {
 			stepResult.Error = moduleResult.Error
 		}
+		stepResult.Clean = moduleResult.Clean && !stepResult.Matched && stepResult.Error == "" && stepCtx.Err() == nil
 	}
 
 	return stepResult

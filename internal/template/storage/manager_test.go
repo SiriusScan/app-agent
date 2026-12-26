@@ -276,3 +276,43 @@ func TestGetStoragePath(t *testing.T) {
 
 	t.Logf("✅ GetStoragePath() returns correct path: %s", storagePath)
 }
+
+func TestDiscoverTemplatesWithErrors(t *testing.T) {
+	const valid = `id: ONE
+info:
+  name: One
+  severity: low
+detection:
+  steps:
+    - type: file_content
+`
+	tests := []struct {
+		name   string
+		files  map[string]string
+		errors int
+	}{
+		{"all loaded", map[string]string{"server/one.yaml": valid}, 0},
+		{"broken server template", map[string]string{"server/one.yaml": valid, "server/two.yaml": "id: ["}, 1},
+		{"invalid custom template", map[string]string{"server/one.yaml": valid, "custom/two.yaml": "id: TWO"}, 1},
+		{"custom template hides the server's", map[string]string{"server/one.yaml": valid, "custom/one.yaml": valid}, 1},
+		{"same ID twice", map[string]string{"server/one.yaml": valid, "server/copy.yaml": valid}, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			manager, err := NewManagerWithBaseDir(dir, zap.NewNop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, content := range tt.files {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			templates, loadErrors := manager.DiscoverTemplatesWithErrors(context.Background())
+			if len(templates) != 1 || len(loadErrors) != tt.errors {
+				t.Errorf("got %d templates and errors %v, want 1 and %d", len(templates), loadErrors, tt.errors)
+			}
+		})
+	}
+}

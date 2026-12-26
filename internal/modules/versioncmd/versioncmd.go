@@ -2,9 +2,11 @@
 package versioncmd
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"time"
 
@@ -21,6 +23,7 @@ type CommandVersionModule struct{}
 //   - command ([]string, required): Command to execute as array [cmd, arg1, arg2, ...]
 //   - regex (string, required): Regular expression to extract version from output
 //   - exit_code (int, optional): Expected exit code. If not specified, any exit code is accepted.
+//   - clean_regex (string, optional): Regular expression that matches the safe answer on stdout.
 func (m *CommandVersionModule) Execute(ctx context.Context, config modules.StepConfig) (*modules.Result, error) {
 	// Create a context with timeout
 	execCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -49,17 +52,23 @@ func (m *CommandVersionModule) Execute(ctx context.Context, config modules.StepC
 	cmd := exec.CommandContext(execCtx, cmdName, cmdArgs...)
 
 	// Capture stdout and stderr
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
 	stdout, err := cmd.Output()
+	// A killed command also returns an ExitError, so ask the context.
+	stopped := err != nil && execCtx.Err() != nil
 	var stderr []byte
-	if exitErr, ok := err.(*exec.ExitError); ok {
-		stderr = exitErr.Stderr
+	if _, ok := err.(*exec.ExitError); ok {
+		stderr = stderrBuf.Bytes()
 	}
 
 	// Get exit code
 	exitCode := 0
+	exited := true
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			exitCode = exitErr.ExitCode()
+			exited = exitErr.Exited()
 		} else if execCtx.Err() == context.DeadlineExceeded {
 			return &modules.Result{
 				Matched: false,
@@ -83,10 +92,14 @@ func (m *CommandVersionModule) Execute(ctx context.Context, config modules.StepC
 			"stdout":        string(stdout),
 			"stderr":        string(stderr),
 		}
-		return &modules.Result{
+		result := &modules.Result{
 			Matched:  false,
 			Evidence: evidence,
-		}, nil
+		}
+		if stopped {
+			result.Error = stoppedError(execCtx)
+		}
+		return result, nil
 	}
 
 	// Combine stdout and stderr for regex matching
@@ -127,10 +140,45 @@ func (m *CommandVersionModule) Execute(ctx context.Context, config modules.StepC
 		"full_output_size": len(output),
 	}
 
-	return &modules.Result{
+	result := &modules.Result{
 		Matched:  matched,
 		Evidence: evidence,
-	}, nil
+	}
+	if matched {
+		return result, nil
+	}
+	if stopped {
+		result.Error = stoppedError(execCtx)
+		return result, nil
+	}
+
+	wantExitCode := 0
+	if expectedExitCode != nil {
+		wantExitCode = *expectedExitCode
+	}
+	// Without an absolute path, PATH or the working directory picks the program,
+	// and the check's context names neither.
+	result.Clean = filepath.IsAbs(cmdName) && exited && exitCode == wantExitCode && stderrBuf.Len() == 0 && isClean(config, stdout)
+
+	return result, nil
+}
+
+// isClean reports whether clean_regex is set, valid and matches stdout.
+func isClean(config modules.StepConfig, stdout []byte) bool {
+	pattern := config.GetString("clean_regex")
+	if pattern == "" {
+		return false
+	}
+	re, err := regexp.Compile(pattern)
+	return err == nil && re.Match(stdout)
+}
+
+// stoppedError says why the command was stopped before it ended by itself.
+func stoppedError(ctx context.Context) string {
+	if ctx.Err() == context.DeadlineExceeded {
+		return "command execution timed out"
+	}
+	return "command execution was cancelled"
 }
 
 // parseConfig extracts configuration values from the config map.
@@ -175,9 +223,10 @@ func init() {
 		Author:      "Sirius Scan",
 		SupportedOS: []string{"linux", "darwin", "windows"},
 		ConfigDocs: map[string]string{
-			"command":   "Command to execute (array of strings: [\"command\", \"arg1\", \"arg2\"])",
-			"regex":     "Regular expression to extract version from output",
-			"exit_code": "Expected exit code (optional, any exit code accepted if not specified)",
+			"command":     "Command to execute (array of strings: [\"command\", \"arg1\", \"arg2\"])",
+			"regex":       "Regular expression to extract version from output",
+			"exit_code":   "Expected exit code (optional, any exit code accepted if not specified)",
+			"clean_regex": "Regular expression that matches the safe answer on stdout (optional, needs an absolute command path)",
 		},
 	}
 

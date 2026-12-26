@@ -1,0 +1,252 @@
+package reporting
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/SiriusScan/app-agent/internal/template/types"
+)
+
+const testRevision = "sha256:50d858e0985ecc7f60418aaf0cc5ab587f42c2570a884095a9e8ccacd0f6545c"
+
+func fileTemplate(id string) *types.Template {
+	return stepTemplate(id, "file_content", map[string]any{"path": filepath.Join(os.TempDir(), "sshd_config")})
+}
+
+func stepTemplate(id, stepType string, config map[string]any) *types.Template {
+	return &types.Template{ID: id, Detection: types.DetectionConfig{Steps: []types.DetectionStep{{Type: stepType, Config: config}}}}
+}
+
+func resultOf(id, findingID string) *types.Result {
+	return &types.Result{TemplateID: id, VulnerabilityID: findingID, Revision: testRevision, Steps: []types.StepResult{{}}}
+}
+
+func cleanResult(id, findingID string) *types.Result {
+	result := resultOf(id, findingID)
+	result.Clean = true
+	return result
+}
+
+func TestCoverageListsOnlyCleanChecks(t *testing.T) {
+	matched := resultOf("MATCHED", "CWE-1")
+	matched.Matched = true
+	noRevision := cleanResult("NO-REVISION", "CWE-1")
+	noRevision.Revision = ""
+	started := time.Now()
+	run := ScanRun{
+		Results: []*types.Result{
+			cleanResult("SSH-001", "CWE-250"), matched, resultOf("SILENT", "CWE-1"), noRevision,
+			cleanResult("", "CWE-1"), cleanResult("bad\nname", "CWE-1"), cleanResult("x ", "CWE-1"),
+			cleanResult(strings.Repeat("x", 192), "CWE-1"), // 201 characters with "template:"
+		},
+		StartedAt:   started,
+		CompletedAt: started.Add(time.Second),
+	}
+
+	got := BuildCoverage(run, "web-01", "agent:web-01")
+	want := []CleanCheck{{Check: Check{ID: "template:SSH-001", Revision: testRevision, Context: "agent:web-01"}}}
+	if !reflect.DeepEqual(got.CleanChecks, want) {
+		t.Errorf("clean checks = %+v, want %+v", got.CleanChecks, want)
+	}
+	if !got.StartedAt.Equal(started) || !got.CompletedAt.Equal(started.Add(time.Second)) || got.Legacy != nil {
+		t.Errorf("unexpected coverage: %+v", got)
+	}
+
+	run.Results = nil
+	if data, _ := json.Marshal(BuildCoverage(run, "web-01", "agent:web-01")); !strings.Contains(string(data), `"clean_checks":[]`) {
+		t.Errorf("clean_checks must be an empty list: %s", data)
+	}
+	if BuildCoverage(run, "", "") != nil {
+		t.Error("a run without a context must have no coverage")
+	}
+}
+
+func TestIncompleteRunHasNoCoverage(t *testing.T) {
+	for name, change := range map[string]func(run *ScanRun){
+		"partial":     func(run *ScanRun) { run.Partial = true },
+		"cancelled":   func(run *ScanRun) { run.Cancelled = true },
+		"lost result": func(run *ScanRun) { run.Results = append(run.Results, nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			started := time.Now()
+			run := ScanRun{Results: []*types.Result{cleanResult("SSH-001", "CWE-250")}, StartedAt: started, CompletedAt: started}
+			if BuildCoverage(run, "web-01", "agent:web-01") == nil {
+				t.Fatal("the complete run must have coverage")
+			}
+			change(&run)
+			if got := BuildCoverage(run, "web-01", "agent:web-01"); got != nil {
+				t.Errorf("coverage = %+v, want none", got)
+			}
+		})
+	}
+}
+
+func TestLegacyFindings(t *testing.T) {
+	matched := resultOf("B", "CWE-1")
+	matched.Matched = true
+	notHere := resultOf("B", "CWE-1")
+	notHere.Steps = nil
+
+	tests := []struct {
+		name   string
+		change func(run *ScanRun)
+		want   bool
+	}{
+		{"both clean", func(*ScanRun) {}, true},
+		{"other one found it", func(run *ScanRun) { run.Results[1] = matched }, true},
+		{"other one has no step here", func(run *ScanRun) { run.Results[1] = notHere }, true},
+		{"other one is not clean", func(run *ScanRun) { run.Results[1] = resultOf("B", "CWE-1") }, false},
+		{"other finding is not clean", func(run *ScanRun) { run.Results[1] = resultOf("B", "CWE-2") }, true},
+		{"nothing is clean", func(run *ScanRun) { run.Results = []*types.Result{notHere, notHere} }, false},
+		{"templates may be missing", func(run *ScanRun) { run.EveryTemplate = false }, false},
+		{"version_cmd", func(run *ScanRun) { run.Templates[1] = stepTemplate("B", "version_cmd", nil) }, false},
+		{"relative path", func(run *ScanRun) {
+			run.Templates[1] = stepTemplate("B", "file_content", map[string]any{"path": "$HOME/.docker/config.json"})
+		}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			run := ScanRun{
+				Templates:     []*types.Template{fileTemplate("A"), fileTemplate("B")},
+				Results:       []*types.Result{cleanResult("A", "CWE-1"), cleanResult("B", "CWE-1")},
+				EveryTemplate: true,
+			}
+			tt.change(&run)
+			legacy := BuildCoverage(run, "web-01", "agent:web-01").Legacy
+			if !tt.want {
+				if legacy != nil {
+					t.Errorf("legacy = %+v, want none", legacy)
+				}
+				return
+			}
+			if want := (&Legacy{AgentID: "web-01", Findings: []string{"CWE-1"}}); !reflect.DeepEqual(legacy, want) {
+				t.Errorf("legacy = %+v, want %+v", legacy, want)
+			}
+		})
+	}
+
+	t.Run("scan root set", func(t *testing.T) {
+		t.Setenv(scanRootEnv, t.TempDir())
+		run := ScanRun{Templates: []*types.Template{fileTemplate("A")}, Results: []*types.Result{cleanResult("A", "CWE-1")}, EveryTemplate: true}
+		if legacy := BuildCoverage(run, "web-01", "agent:web-01").Legacy; legacy != nil {
+			t.Errorf("legacy = %+v, want none", legacy)
+		}
+	})
+}
+
+func TestForSend(t *testing.T) {
+	// Built as in a scan, so that a lost monotonic reading shows here.
+	started := time.Now()
+	cov := BuildCoverage(ScanRun{StartedAt: started, CompletedAt: started}, "web-01", "agent:web-01")
+	if cov == nil {
+		t.Fatal("no coverage")
+	}
+	now := time.Now().Add(20 * time.Second)
+
+	sent := cov.ForSend(now)
+	if sent == nil || !sent.SentAt.Equal(now) || !cov.SentAt.IsZero() {
+		t.Fatalf("sent = %+v, original = %+v", sent, cov)
+	}
+	for _, tt := range []struct {
+		shift time.Duration
+		used  bool
+	}{{4 * time.Second, true}, {6 * time.Second, false}, {-4 * time.Second, true}, {-6 * time.Second, false}} {
+		if got := cov.ForSend(shiftWallClock(now, tt.shift)) != nil; got != tt.used {
+			t.Errorf("clock moved by %v: used = %v, want %v", tt.shift, got, tt.used)
+		}
+	}
+}
+
+// shiftWallClock returns t as time.Now would after somebody set the clock. The
+// time package has no way to change only one of its two readings.
+func shiftWallClock(t time.Time, shift time.Duration) time.Time {
+	t = t.Add(shift)
+	(*[2]int64)(unsafe.Pointer(&t))[1] -= int64(shift) // the monotonic reading
+	return t
+}
+
+func TestContext(t *testing.T) {
+	t.Setenv("HOME", "/home/private-name")
+	t.Setenv(scanRootEnv, "")
+	base := CheckContext("web-01")
+	if !regexp.MustCompile(`^agent:web-01;uid:[^;]+;env:[0-9a-f]{16}$`).MatchString(base) {
+		t.Fatalf("context = %q", base)
+	}
+	if strings.Contains(base, "private-name") {
+		t.Error("the context shows the home folder")
+	}
+	if CheckContext("web-01") != base {
+		t.Error("the context is not stable")
+	}
+	if CheckContext("web-02") == base || CheckContext("") != "" {
+		t.Error("the context must name the host")
+	}
+
+	t.Setenv(scanRootEnv, "/srv")
+	if CheckContext("web-01") == base {
+		t.Error("the scan root does not change the context")
+	}
+	t.Setenv(scanRootEnv, "")
+	t.Setenv("HOME", "/home/other")
+	if CheckContext("web-01") == base {
+		t.Error("HOME does not change the context")
+	}
+}
+
+func TestReadMachineID(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "machine-id")
+	if err := os.WriteFile(file, []byte("0123abcd\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name, path, want string
+		fails            bool
+	}{
+		{"present", file, "0123abcd", false},
+		{"no file", filepath.Join(dir, "missing"), "", false},
+		{"cannot be read", dir, "", true}, // a folder fails for root too
+	} {
+		got, err := readMachineID(tt.path)
+		if got != tt.want || (err != nil) != tt.fails {
+			t.Errorf("%s: got %q and %v", tt.name, got, err)
+		}
+	}
+}
+
+// testdata/coverage-valid.json is the fixture of the contract in go-api.
+func TestCoverageHasTheContractShape(t *testing.T) {
+	fixture, err := os.ReadFile("testdata/coverage-valid.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(fixture)))
+	decoder.DisallowUnknownFields()
+	var cov Coverage
+	if err := decoder.Decode(&cov); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(cov)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var got, want map[string]any
+	if err := json.Unmarshal(encoded, &got); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(fixture, &want); err != nil {
+		t.Fatal(err)
+	}
+	want["completed_at"] = "2026-12-24T10:00:12.25Z" // Go drops the last zero
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %v\nwant %v", got, want)
+	}
+}

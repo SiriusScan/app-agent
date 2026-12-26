@@ -10,7 +10,8 @@ import (
 
 // ConvertTemplateResultsToVulnerabilities converts template scan results to sirius.Vulnerability format.
 // Only matched templates are converted to vulnerabilities.
-func ConvertTemplateResultsToVulnerabilities(results []*types.Result) []sirius.Vulnerability {
+// checkContext is the CheckContext of this agent; each finding names its check with it.
+func ConvertTemplateResultsToVulnerabilities(results []*types.Result, checkContext string) []sirius.Vulnerability {
 	vulnerabilities := make([]sirius.Vulnerability, 0)
 
 	for _, result := range results {
@@ -50,6 +51,9 @@ func ConvertTemplateResultsToVulnerabilities(results []*types.Result) []sirius.V
 			"template_id": result.TemplateID,
 			"confidence":  result.Confidence,
 		}
+		if check, ok := checkOf(result, checkContext); ok {
+			metadata["check"] = check
+		}
 		if len(result.CVE) > 1 {
 			metadata["additional_cves"] = result.CVE[1:]
 		}
@@ -82,15 +86,19 @@ func ConvertTemplateResultsToVulnerabilities(results []*types.Result) []sirius.V
 	return vulnerabilities
 }
 
+// HostID returns the host identity that a report for this fingerprint carries.
+func HostID(fp *fingerprint.HostFingerprint) string {
+	if fp.HostID == "" {
+		// Preserve callers constructing older fingerprints without HostID.
+		return fp.AgentID
+	}
+	return fp.HostID
+}
+
 // BuildHostData constructs a sirius.Host from fingerprint and vulnerabilities.
 func BuildHostData(fp *fingerprint.HostFingerprint, vulns []sirius.Vulnerability) sirius.Host {
-	hostID := fp.HostID
-	if hostID == "" {
-		// Preserve callers constructing older fingerprints without HostID.
-		hostID = fp.AgentID
-	}
 	return sirius.Host{
-		HID:             hostID,             // Use the configured backend host identity
+		HID:             HostID(fp),         // Use the configured backend host identity
 		OS:              fp.OS,              // Operating system
 		OSVersion:       fp.OSVersion,       // OS version
 		IP:              fp.PrimaryIP,       // Primary IP address

@@ -87,7 +87,7 @@ func TestConvertTemplateResultsToVulnerabilities(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			vulns := ConvertTemplateResultsToVulnerabilities(tt.results)
+			vulns := ConvertTemplateResultsToVulnerabilities(tt.results, "")
 
 			if len(vulns) != tt.expectedCount {
 				t.Errorf("got %d vulnerabilities, want %d", len(vulns), tt.expectedCount)
@@ -128,7 +128,7 @@ func TestBuildHostData(t *testing.T) {
 			Matched:      true,
 			Severity:     types.SeverityCritical,
 		},
-	})
+	}, "")
 
 	host := BuildHostData(fp, vulns)
 
@@ -305,5 +305,19 @@ func TestBuildHostDataConfiguredIdentity(t *testing.T) {
 				t.Fatal("template reporting changed agent identity")
 			}
 		})
+	}
+}
+
+func TestFindingNamesItsCheck(t *testing.T) {
+	named := &types.Result{TemplateID: "SSH-001", Revision: "sha256:1", Matched: true}
+	unnamed := &types.Result{TemplateID: "SSH-002", Matched: true}
+	vulns := ConvertTemplateResultsToVulnerabilities([]*types.Result{named, unnamed}, "agent:web-01")
+
+	want := Check{ID: "template:SSH-001", Revision: "sha256:1", Context: "agent:web-01"}
+	if got := vulns[0].Metadata["check"]; got != want {
+		t.Errorf("check = %+v, want %+v", got, want)
+	}
+	if got, exists := vulns[1].Metadata["check"]; exists {
+		t.Errorf("a result without revision must not name a check, got %+v", got)
 	}
 }

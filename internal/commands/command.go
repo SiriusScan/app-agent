@@ -6,6 +6,7 @@ import (
 
 	"github.com/SiriusScan/app-agent/internal/apiclient"
 	"github.com/SiriusScan/app-agent/internal/config"
+	"github.com/SiriusScan/app-agent/internal/template/reporting"
 	"github.com/SiriusScan/go-api/sirius"
 	"go.uber.org/zap"
 )
@@ -44,7 +45,7 @@ type TemplateSync interface {
 type APIClient interface {
 	UpdateHostRecord(ctx context.Context, apiBaseURL string, hostData sirius.Host) error
 	UpdateHostRecordWithEnhancedData(ctx context.Context, apiBaseURL string, hostData sirius.Host,
-		softwareInventory, systemFingerprint, agentMetadata map[string]interface{}) error
+		softwareInventory, systemFingerprint, agentMetadata map[string]interface{}, cov *reporting.Coverage) (reporting.CoverageAnswer, error)
 }
 
 // --- Default API Client Implementation ---
@@ -69,8 +70,8 @@ func (a *apiClientAdapter) UpdateHostRecord(ctx context.Context, apiBaseURL stri
 
 // UpdateHostRecordWithEnhancedData delegates to apiclient.UpdateHostRecordWithEnhancedData.
 func (a *apiClientAdapter) UpdateHostRecordWithEnhancedData(ctx context.Context, apiBaseURL string, hostData sirius.Host,
-	softwareInventory, systemFingerprint, agentMetadata map[string]interface{}) error {
-	return apiclient.UpdateHostRecordWithEnhancedData(ctx, apiBaseURL, hostData, softwareInventory, systemFingerprint, agentMetadata)
+	softwareInventory, systemFingerprint, agentMetadata map[string]interface{}, cov *reporting.Coverage) (reporting.CoverageAnswer, error) {
+	return apiclient.UpdateHostRecordWithEnhancedData(ctx, apiBaseURL, hostData, softwareInventory, systemFingerprint, agentMetadata, cov)
 }
 
 // --- End Default API Client Implementation ---
