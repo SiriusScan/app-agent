@@ -123,7 +123,7 @@ type Server struct {
 	savingScans    map[agentScanKey]int
 
 	savingResults resultBudget // results of all connections
-	firstMessages atomic.Int32 // connections whose first message is being read
+	firstMessages firstMessageQueue
 
 	// Work that Stop waits for
 	backgroundMutex  sync.Mutex
@@ -323,10 +323,8 @@ func (s *Server) Ping(ctx context.Context, req *pb.PingRequest) (*pb.PingRespons
 // receiveFirst reads the message that says who the agent is. The sender is not
 // authenticated yet, so time and the number of such connections are limited.
 func (s *Server) receiveFirst(stream pb.HelloService_ConnectStreamServer) (*pb.AgentMessage, error) {
-	if s.firstMessages.Add(1) > maxFirstMessages {
-		s.firstMessages.Add(-1)
-		return nil, &streamError{code: codes.Unavailable, reason: "too many agents are connecting at once, try again later"}
-	}
+	place := s.firstMessages.enter(peerAddress(stream.Context()))
+	defer s.firstMessages.leave(place)
 	limit := s.firstMessageLimit
 	if limit <= 0 {
 		limit = defaultFirstMessageTimeout
@@ -342,7 +340,6 @@ func (s *Server) receiveFirst(stream pb.HelloService_ConnectStreamServer) (*pb.A
 	go func() {
 		// Recv returns when this handler does, because that ends the stream.
 		msg, err := stream.Recv()
-		s.firstMessages.Add(-1)
 		first <- received{msg, err}
 	}()
 	select {
@@ -350,6 +347,8 @@ func (s *Server) receiveFirst(stream pb.HelloService_ConnectStreamServer) (*pb.A
 		return in.msg, in.err
 	case <-timer.C:
 		return nil, &streamError{code: codes.Unavailable, reason: "the agent did not send its first message in time"}
+	case <-place.evicted:
+		return nil, &streamError{code: codes.Unavailable, reason: "too many agents are connecting at once, try again later"}
 	case <-s.stopping():
 		return nil, &streamError{code: codes.Unavailable, reason: "the server is stopping"}
 	}
@@ -381,7 +380,7 @@ func (s *Server) ConnectStream(stream pb.HelloService_ConnectStreamServer) error
 	fmt.Printf("Agent connected to stream: %s\n", agentID)
 
 	// Authentication must succeed before the stream is registered or welcomed.
-	issuedToken, err := s.authenticateAgent(stream.Context(), agentID, msg.GetAuthToken(), msg.GetEnrollmentCredential())
+	issuedToken, err := s.authenticateUntilStop(stream.Context(), agentID, msg.GetAuthToken(), msg.GetEnrollmentCredential())
 	if err != nil {
 		s.logger.Warn("Agent token authentication failed", zap.String("agent_id", agentID),
 			zap.String("code", status.Code(err).String()), zap.Error(err))
@@ -1480,29 +1479,37 @@ func knownAgentHostIP(agentID, agentHostname, agentPrimaryIP string, scanResult 
 	return "", ""
 }
 
-// hostLookupTimeout bounds all DNS lookups for one result.
+// hostLookupTimeout bounds the DNS lookups for one result, which run at the same time.
 const hostLookupTimeout = time.Second
+
+// agentLookup is what DNS says about an agent's names.
+type agentLookup struct {
+	addresses []string
+	// uncertain says that DNS gave no answer for a name. That is not the same as
+	// an answer that the name does not exist.
+	uncertain bool
+}
 
 // agentAddresses resolves the agent's names when only DNS can match it to a scan
 // target. It must run before the scan is updated: a slow lookup between read and
 // write would make the update lose to other writers.
-func (s *Server) agentAddresses(ctx context.Context, kv scanStateStore, agentID, scanID, agentHostname, agentPrimaryIP string) ([]string, error) {
+func (s *Server) agentAddresses(ctx context.Context, kv scanStateStore, agentID, scanID, agentHostname, agentPrimaryIP string) (agentLookup, error) {
 	raw, exists, err := kv.Get(ctx, "currentScan")
 	if err != nil {
-		return nil, fmt.Errorf("read currentScan: %w: %w", errScanStoreUnavailable, err)
+		return agentLookup{}, fmt.Errorf("read currentScan: %w: %w", errScanStoreUnavailable, err)
 	}
 	if !exists {
-		return nil, nil
+		return agentLookup{}, nil
 	}
 	_, scan, err := decodeCurrentScan(raw)
 	if err != nil {
-		return nil, err
+		return agentLookup{}, err
 	}
 	if scan.ID != scanID || terminalScanStatus(scan.Status) || len(scan.Targets) == 0 {
-		return nil, nil
+		return agentLookup{}, nil
 	}
 	if ip, _ := knownAgentHostIP(agentID, agentHostname, agentPrimaryIP, scan); ip != "" {
-		return nil, nil
+		return agentLookup{}, nil
 	}
 
 	lookup := s.lookupHost
@@ -1511,15 +1518,28 @@ func (s *Server) agentAddresses(ctx context.Context, kv scanStateStore, agentID,
 	}
 	ctx, cancel := context.WithTimeout(ctx, hostLookupTimeout)
 	defer cancel()
-	var addresses []string
+	var names []string
 	if agentHostname != "" {
-		addresses, _ = lookup(ctx, agentHostname)
+		names = append(names, agentHostname)
 	}
 	if agentID != agentHostname && !isConcreteHostIP(agentID) {
-		more, _ := lookup(ctx, agentID)
-		addresses = append(addresses, more...)
+		names = append(names, agentID)
 	}
-	return addresses, nil
+	found := make([][]string, len(names))
+	failed := make([]bool, len(names))
+	var lookups sync.WaitGroup
+	for i, name := range names {
+		lookups.Add(1)
+		go func() {
+			defer lookups.Done()
+			addresses, err := lookup(ctx, name)
+			var dnsErr *net.DNSError
+			failed[i] = err != nil && !(errors.As(err, &dnsErr) && dnsErr.IsNotFound)
+			found[i] = addresses
+		}()
+	}
+	lookups.Wait()
+	return agentLookup{addresses: slices.Concat(found...), uncertain: slices.Contains(failed, true)}, nil
 }
 
 // resolveAgentHostIP determines the correct target IP for an agent that reported scan results.
@@ -1534,8 +1554,10 @@ func (s *Server) agentAddresses(ctx context.Context, kv scanStateStore, agentID,
 //  8. Primary IP if concrete (last resort)
 //  9. Empty string — caller must not create a fake host row
 //
-// Strategies 4 and 5 use addresses, which agentAddresses looked up before.
-func (s *Server) resolveAgentHostIP(agentID, agentHostname, agentPrimaryIP string, addresses []string, scanResult *goapistore.ScanResult) string {
+// Strategies 4 and 5 use the addresses that agentAddresses looked up before.
+// Strategies 6 and 7 are guesses, so they are skipped when DNS gave no answer:
+// the findings could end up on another machine.
+func (s *Server) resolveAgentHostIP(agentID, agentHostname, agentPrimaryIP string, dns agentLookup, scanResult *goapistore.ScanResult) string {
 	claimedIPs := buildAgentClaimedIPs(scanResult)
 
 	if ip, match := knownAgentHostIP(agentID, agentHostname, agentPrimaryIP, scanResult); ip != "" {
@@ -1547,7 +1569,7 @@ func (s *Server) resolveAgentHostIP(agentID, agentHostname, agentPrimaryIP strin
 	}
 
 	// Strategies 4 and 5: resolved addresses of hostname and agent ID
-	for _, ip := range addresses {
+	for _, ip := range dns.addresses {
 		for _, target := range scanResult.Targets {
 			if agentIPMatchesTarget(ip, target) {
 				s.logger.Info("Resolved agent name to target IP via DNS",
@@ -1561,7 +1583,7 @@ func (s *Server) resolveAgentHostIP(agentID, agentHostname, agentPrimaryIP strin
 
 	// Strategy 6: First existing host with concrete IP not yet claimed by another agent
 	for _, h := range scanResult.Hosts {
-		if !isConcreteHostIP(h.IP) || claimedIPs[h.IP] {
+		if dns.uncertain || !isConcreteHostIP(h.IP) || claimedIPs[h.IP] {
 			continue
 		}
 		s.logger.Info("Using first unclaimed discovered host for agent",
@@ -1572,7 +1594,7 @@ func (s *Server) resolveAgentHostIP(agentID, agentHostname, agentPrimaryIP strin
 
 	// Strategy 7: First concrete single-IP target not yet claimed
 	for _, target := range scanResult.Targets {
-		if !isConcreteHostIP(target) || claimedIPs[target] {
+		if dns.uncertain || !isConcreteHostIP(target) || claimedIPs[target] {
 			continue
 		}
 		s.logger.Info("Using first unclaimed concrete scan target for agent",
@@ -1592,7 +1614,8 @@ func (s *Server) resolveAgentHostIP(agentID, agentHostname, agentPrimaryIP strin
 	s.logger.Warn("Could not resolve agent to a concrete host IP; skipping host/vuln merge for this result",
 		zap.String("agent_id", agentID),
 		zap.String("hostname", agentHostname),
-		zap.String("primary_ip", agentPrimaryIP))
+		zap.String("primary_ip", agentPrimaryIP),
+		zap.Bool("dns_gave_no_answer", dns.uncertain))
 	return ""
 }
 

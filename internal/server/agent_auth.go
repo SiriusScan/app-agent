@@ -56,6 +56,28 @@ func (s *Server) validateAgentToken(ctx context.Context, agentID, token string) 
 	return meta, authError(codes.Unauthenticated, "the server does not accept this agent's token", err)
 }
 
+// authenticateUntilStop does not wait for a token check when the server stops: the
+// store may be unreachable. An enrollment runs to its end, because a token that was
+// stored and never sent would lock the agent out.
+func (s *Server) authenticateUntilStop(ctx context.Context, agentID, suppliedToken, credential string) (string, error) {
+	if suppliedToken == "" {
+		return s.authenticateAgent(ctx, agentID, suppliedToken, credential)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	checked := make(chan error, 1)
+	go func() {
+		_, err := s.authenticateAgent(ctx, agentID, suppliedToken, credential)
+		checked <- err
+	}()
+	select {
+	case err := <-checked:
+		return "", err
+	case <-s.stopping():
+		return "", &streamError{code: codes.Unavailable, reason: "the server is stopping"}
+	}
+}
+
 // authenticateAgent returns a token only to the connection that atomically
 // enrolled the agent. Failed reads, unsupported stores, and concurrent losers
 // cannot enroll, replace a token, or register a stream.

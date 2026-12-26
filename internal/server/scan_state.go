@@ -190,6 +190,10 @@ func encodeCurrentScan(decoded []byte, scan *goapistore.ScanResult, agent goapis
 	if err != nil {
 		return "", err
 	}
+	updated, err = keepEntryFields(decoded, updated, "hosts", "vulnerabilities")
+	if err != nil {
+		return "", err
+	}
 	return base64Encode(updated), nil
 }
 
@@ -243,7 +247,7 @@ func (s *Server) mergeAgentScanState(ctx context.Context, kv scanStateStore, age
 	if result == nil || agentID == "" || scanID == "" {
 		return nil, fmt.Errorf("result, agent ID, and scan ID are required")
 	}
-	addresses, err := s.agentAddresses(ctx, kv, agentID, scanID, hostname, primaryIP)
+	dns, err := s.agentAddresses(ctx, kv, agentID, scanID, hostname, primaryIP)
 	if err != nil {
 		return nil, err
 	}
@@ -277,7 +281,7 @@ func (s *Server) mergeAgentScanState(ctx context.Context, kv scanStateStore, age
 				return "", false, nil // Duplicate or late callback: first terminal result wins.
 			}
 		}
-		hostIP := s.resolveAgentHostIP(agentID, hostname, primaryIP, addresses, scan)
+		hostIP := s.resolveAgentHostIP(agentID, hostname, primaryIP, dns, scan)
 		now := time.Now().UTC().Format(time.RFC3339)
 		meta.DispatchedAgents = appendUniqueString(meta.DispatchedAgents, agentID)
 		entry := AgentStatusEntry{AgentID: agentID, CompletedAt: now, Status: "completed"}
@@ -375,6 +379,49 @@ func overlayJSONFields(original, updated []byte) ([]byte, error) {
 		oldFields[key] = value
 	}
 	return json.Marshal(oldFields)
+}
+
+// keepEntryFields does the same for the entries of lists that only grow at the
+// end, so an entry's position identifies it.
+func keepEntryFields(original, updated []byte, keys ...string) ([]byte, error) {
+	var oldFields, newFields map[string]json.RawMessage
+	if err := json.Unmarshal(original, &oldFields); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(updated, &newFields); err != nil {
+		return nil, err
+	}
+	for _, key := range keys {
+		if len(oldFields[key]) == 0 || len(newFields[key]) == 0 {
+			continue
+		}
+		var oldEntries, newEntries []json.RawMessage
+		if err := json.Unmarshal(oldFields[key], &oldEntries); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(newFields[key], &newEntries); err != nil {
+			return nil, err
+		}
+		if len(oldEntries) == 0 || len(newEntries) < len(oldEntries) {
+			continue
+		}
+		for i, entry := range oldEntries {
+			if string(entry) == "null" {
+				continue
+			}
+			merged, err := overlayJSONFields(entry, newEntries[i])
+			if err != nil {
+				return nil, err
+			}
+			newEntries[i] = merged
+		}
+		list, err := json.Marshal(newEntries)
+		if err != nil {
+			return nil, err
+		}
+		newFields[key] = list
+	}
+	return json.Marshal(newFields)
 }
 
 // Fold an accepted authoritative snapshot into the legacy projection. Merging

@@ -23,7 +23,7 @@ const (
 	maxResultBytes       = 2 * maxAgentMessageSize // per connection
 	maxServerResultBytes = 8 * maxAgentMessageSize // all connections
 	// maxFirstMessages bounds the connections whose first message is being read.
-	// Nothing is known about their senders yet.
+	// Nothing is known about their senders yet. See firstMessageQueue.
 	maxFirstMessages           = 32
 	defaultFirstMessageTimeout = 10 * time.Second
 	// maxReportedScans bounds the scan IDs taken from one heartbeat.

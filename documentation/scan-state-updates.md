@@ -59,12 +59,17 @@ then, the agent never got the command and the reply is an ordinary failure. If i
 had started, nobody can tell whether the agent got it. The server then ends the
 connection and replies with `"success": false` and `"outcomeUnknown": true`. A
 requester must not say that the command did not run, and must not repeat it by
-itself. If the agent did run it, its result is accepted after it reconnects.
+itself. If the agent did run it, the output is still saved after it reconnects.
+In a scan, the UI marks such an agent as failed. The first final status wins, so
+findings that arrive later are not added to that scan.
 
 ## New connections
 
 An agent has 10 seconds to send its first message, and at most 32 connections may
-be waiting for theirs. Others are ended with `Unavailable`, and agents try again.
+be waiting for theirs. When all places are taken, a new connection replaces the
+oldest one from the address that holds most of them. The replaced connection ends
+with `Unavailable`, and agents try again. Senders that open connections and stay
+silent therefore cannot keep agents out.
 
 ## Ending scans that no agent will finish
 

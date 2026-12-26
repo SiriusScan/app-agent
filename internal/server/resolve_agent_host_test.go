@@ -3,7 +3,9 @@ package server
 import (
 	"context"
 	"errors"
+	"net"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -46,7 +48,7 @@ func TestResolveAgentHostIP_CIDRTargetMatchesPrimary(t *testing.T) {
 		Targets: []string{"10.0.0.0/24"},
 		Hosts:   []goapistore.HostEntry{},
 	}
-	ip := s.resolveAgentHostIP("agent-1", "", "10.0.0.5", nil, sr)
+	ip := s.resolveAgentHostIP("agent-1", "", "10.0.0.5", agentLookup{}, sr)
 	if ip != "10.0.0.5" {
 		t.Fatalf("got %q want 10.0.0.5", ip)
 	}
@@ -58,7 +60,7 @@ func TestResolveAgentHostIP_DoesNotReturnCIDRString(t *testing.T) {
 		Targets: []string{"10.0.0.0/24"},
 		Hosts:   []goapistore.HostEntry{},
 	}
-	ip := s.resolveAgentHostIP("not-a-hostname", "", "", nil, sr)
+	ip := s.resolveAgentHostIP("not-a-hostname", "", "", agentLookup{}, sr)
 	if ip != "" {
 		t.Fatalf("expected empty host key when nothing can be resolved, got %q (must not be CIDR)", ip)
 	}
@@ -75,7 +77,7 @@ func TestResolveAgentHostIP_MergesOntoDiscoveredHost(t *testing.T) {
 			{ID: "10.0.0.7", IP: "10.0.0.7", Hostname: "h1", Sources: []string{"network"}},
 		},
 	}
-	ip := s.resolveAgentHostIP("agent-1", "", "", nil, sr)
+	ip := s.resolveAgentHostIP("agent-1", "", "", agentLookup{}, sr)
 	if ip != "10.0.0.7" {
 		t.Fatalf("got %q want first unclaimed discovered host 10.0.0.7", ip)
 	}
@@ -101,9 +103,12 @@ func TestAppendAgentVulnerabilitiesDeduped(t *testing.T) {
 // mergeWithLookup merges a result of agent "web-01" on host "web-01.example.test".
 func mergeWithLookup(t *testing.T, state *fakeScanStateStore, lookup func(context.Context, string) ([]string, error)) (*agentScanMerge, []string) {
 	t.Helper()
+	var mu sync.Mutex
 	var names []string
 	s := &Server{logger: zap.NewNop(), lookupHost: func(ctx context.Context, name string) ([]string, error) {
+		mu.Lock()
 		names = append(names, name)
+		mu.Unlock()
 		return lookup(ctx, name)
 	}}
 	merged, err := s.mergeAgentScanState(t.Context(), state, "web-01", "scan-a", &pb.CommandResult{},
@@ -111,6 +116,7 @@ func mergeWithLookup(t *testing.T, state *fakeScanStateStore, lookup func(contex
 	if err != nil || merged == nil {
 		t.Fatalf("result not merged: %v", err)
 	}
+	slices.Sort(names)
 	return merged, names
 }
 
@@ -133,7 +139,7 @@ func TestHostLookupRunsOnceBeforeTheUpdate(t *testing.T) {
 	if merged.hostIP != "192.0.2.9" || conflicts != 4 {
 		t.Fatalf("host %q after %d attempts", merged.hostIP, conflicts)
 	}
-	if !slices.Equal(names, []string{"web-01.example.test", "web-01"}) {
+	if !slices.Equal(names, []string{"web-01", "web-01.example.test"}) {
 		t.Fatalf("looked up %v, want each name once", names)
 	}
 }
@@ -163,5 +169,44 @@ func TestBlockedHostLookupDoesNotLoseTheResult(t *testing.T) {
 	}
 	if scan := decodeTestScan(t, state.value("currentScan")); scan.Status != "completed" {
 		t.Fatalf("scan %s", scan.Status)
+	}
+}
+
+func TestSlowHostLookupDoesNotHideTheOtherName(t *testing.T) {
+	scan := decodeTestScan(t, testScan(t, "running", "web-01"))
+	scan.Hosts = []goapistore.HostEntry{{ID: "192.0.2.50", IP: "192.0.2.50"}}
+	state := &fakeScanStateStore{values: map[string]string{"currentScan": encodeTestScan(t, scan)}}
+	merged, _ := mergeWithLookup(t, state, func(ctx context.Context, name string) ([]string, error) {
+		if name == "web-01" {
+			return []string{"192.0.2.9"}, nil
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	if merged.hostIP != "192.0.2.9" {
+		t.Fatalf("findings attached to %q, want the agent's own host", merged.hostIP)
+	}
+}
+
+func TestHostIsGuessedOnlyWhenDNSAnswered(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"unknown name", &net.DNSError{Err: "no such host", IsNotFound: true}, "192.0.2.50"},
+		{"timeout", &net.DNSError{Err: "i/o timeout", IsTimeout: true}, ""},
+		{"server failure", &net.DNSError{Err: "server misbehaving", IsTemporary: true}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scan := decodeTestScan(t, testScan(t, "running", "web-01"))
+			scan.Hosts = []goapistore.HostEntry{{ID: "192.0.2.50", IP: "192.0.2.50"}}
+			scan.Targets = append(scan.Targets, "192.0.2.51")
+			state := &fakeScanStateStore{values: map[string]string{"currentScan": encodeTestScan(t, scan)}}
+			merged, _ := mergeWithLookup(t, state, func(context.Context, string) ([]string, error) { return nil, tc.err })
+			if merged.hostIP != tc.want {
+				t.Fatalf("findings attached to %q, want %q", merged.hostIP, tc.want)
+			}
+		})
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -22,6 +23,7 @@ import (
 	"github.com/SiriusScan/app-agent/internal/command"
 	"github.com/SiriusScan/app-agent/internal/template/types"
 	pb "github.com/SiriusScan/app-agent/proto/hello"
+	goapistore "github.com/SiriusScan/go-api/sirius/store"
 	"go.uber.org/zap"
 )
 
@@ -645,10 +647,14 @@ func TestResultBytesAreBounded(t *testing.T) {
 
 func TestSilentConnectionsAreBounded(t *testing.T) {
 	srv, _, _, _ := sessionTestServer("")
-	open := func() (*scriptedStream, <-chan error) {
+	open := func(address string, first ...*pb.AgentMessage) (*scriptedStream, <-chan error) {
 		// As in gRPC, the stream context ends when the handler returns.
 		ctx, cancel := context.WithCancel(t.Context())
+		ctx = peer.NewContext(ctx, &peer.Peer{Addr: &net.TCPAddr{IP: net.ParseIP(address), Port: 40000}})
 		stream := &scriptedStream{ctx: ctx, incoming: make(chan *pb.AgentMessage, 1), frames: make(chan *pb.ServerMessage, 8)}
+		for _, msg := range first {
+			stream.incoming <- msg
+		}
 		done := make(chan error, 1)
 		go func() {
 			err := srv.ConnectStream(stream)
@@ -657,27 +663,67 @@ func TestSilentConnectionsAreBounded(t *testing.T) {
 		}()
 		return stream, done
 	}
-	srv.firstMessageLimit = 200 * time.Millisecond
+	srv.firstMessageLimit = time.Second
+	// Slow agent from its own address, older than the flood.
+	slow, slowDone := open("192.0.2.10")
+	eventually(t, "slow agent", func() bool { return srv.firstMessages.size() == 1 })
+	const extra = 5
 	var silent []<-chan error
-	for range maxFirstMessages {
-		_, done := open()
+	for i := range maxFirstMessages + extra {
+		_, done := open("192.0.2.66")
 		silent = append(silent, done)
-	}
-	eventually(t, "silent connections", func() bool { return srv.firstMessages.Load() == maxFirstMessages })
-	_, refused := open()
-	if err := awaitTestValue(t, refused); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "too many") {
-		t.Fatalf("got %v, want a refusal", err)
-	}
-	for _, done := range silent {
-		if err := awaitTestValue(t, done); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "in time") {
-			t.Fatalf("got %v, want a timeout", err)
+		eventually(t, "silent connection", func() bool { return srv.firstMessages.size() == min(i+2, maxFirstMessages) })
+		if i >= maxFirstMessages-1 { // full: the oldest silent connection makes room
+			victim := silent[i-(maxFirstMessages-1)]
+			if err := awaitTestValue(t, victim); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "too many") {
+				t.Fatalf("got %v, want a replaced connection", err)
+			}
 		}
 	}
-	eventually(t, "free places", func() bool { return srv.firstMessages.Load() == 0 })
-	connect(t, srv)
-	time.Sleep(2 * srv.firstMessageLimit)
+	// Agents still get in, also from the address of the silent connections.
+	slow.incoming <- heartbeatMessage(fixtureToken)
+	if msg := awaitTestValue(t, slow.frames); msg.GetId() != "welcome-status" {
+		t.Fatalf("no welcome: %v", msg)
+	}
+	next, _ := open("192.0.2.66", heartbeatMessage(fixtureToken))
+	if msg := awaitTestValue(t, next.frames); msg.GetId() != "welcome-status" {
+		t.Fatalf("no welcome: %v", msg)
+	}
+	if err := awaitTestValue(t, slowDone); status.Code(err) != codes.Aborted {
+		t.Fatalf("got %v, want the older connection replaced by the newer", err)
+	}
+	if err := awaitTestValue(t, silent[len(silent)-1]); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "in time") {
+		t.Fatalf("got %v, want a timeout", err)
+	}
+	eventually(t, "free places", func() bool { return srv.firstMessages.size() == 0 })
+	time.Sleep(100 * time.Millisecond)
 	if srv.agentConnection("fixture") == nil {
 		t.Fatal("the limit for the first message ended a working connection")
+	}
+}
+
+type hangingAuthKV struct {
+	agentAuthKV
+	reading, release chan struct{}
+}
+
+func (s *hangingAuthKV) GetValue(context.Context, string) (goapistore.ValkeyResponse, error) {
+	close(s.reading)
+	<-s.release // like a client that does not watch its context
+	return goapistore.ValkeyResponse{}, errors.New("late")
+}
+
+func TestServerStopDoesNotWaitForTokenCheck(t *testing.T) {
+	kv := &hangingAuthKV{reading: make(chan struct{}), release: make(chan struct{})}
+	defer close(kv.release)
+	srv := authTestServer(kv)
+	srv.syncCtx, srv.syncCancel = context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.ConnectStream(authTestStream(fixtureToken)) }()
+	awaitTestValue(t, kv.reading)
+	srv.syncCancel()
+	if err := awaitTestValue(t, done); status.Code(err) != codes.Unavailable {
+		t.Fatalf("got %v, want Unavailable", err)
 	}
 }
 

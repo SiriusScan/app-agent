@@ -19,8 +19,9 @@ const (
 	maxHeldResults    = 100
 	maxHeldBytes      = 64 << 20
 	maxResultAge      = 15 * time.Minute
-	// The server saves results in the background and ends the connection when
-	// too many are in progress (32), so only a few may await acknowledgment.
+	// The server saves at most 32 results per connection at the same time and
+	// reads nothing more until there is room, so only a few may await
+	// acknowledgment. Otherwise heartbeats would wait as well.
 	maxUnacknowledged = 8
 
 	// welcomeCommandID marks the status command that opens every session.
