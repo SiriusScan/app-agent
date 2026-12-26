@@ -183,6 +183,8 @@ func (e *Executor) executeStep(ctx context.Context, step types.DetectionStep, in
 	// Execute module
 	moduleResult, err := module.Execute(stepCtx, step.Config)
 	stepResult.Duration = time.Since(startTime)
+	// Not an Error: evaluateLogic skips those, which would change what matches.
+	stepResult.Incomplete = stepCtx.Err() != nil || moduleResult == nil || moduleResult.Incomplete
 
 	if err != nil {
 		stepResult.Error = fmt.Sprintf("module execution error: %v", err)
@@ -196,7 +198,7 @@ func (e *Executor) executeStep(ctx context.Context, step types.DetectionStep, in
 		if moduleResult.Error != "" {
 			stepResult.Error = moduleResult.Error
 		}
-		stepResult.Clean = moduleResult.Clean && !stepResult.Matched && stepResult.Error == "" && stepCtx.Err() == nil
+		stepResult.Clean = moduleResult.Clean && !stepResult.Matched && stepResult.Error == "" && !stepResult.Incomplete
 	}
 
 	return stepResult

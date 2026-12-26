@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,9 +16,11 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/SiriusScan/app-agent/internal/commands"
 	"github.com/SiriusScan/app-agent/internal/config"
+	"github.com/SiriusScan/app-agent/internal/output"
 	templateagent "github.com/SiriusScan/app-agent/internal/template/agent"
 	"github.com/SiriusScan/app-agent/internal/template/reporting"
 	"github.com/SiriusScan/app-agent/internal/template/types"
@@ -267,14 +270,16 @@ func TestShouldSubmitToAPI(t *testing.T) {
 		APIClient: commands.NewAPIClientAdapter(),
 	}
 	matched, clean, silent := &types.Result{Matched: true}, &types.Result{Clean: true}, &types.Result{}
+	one, two := []*types.Template{{}}, []*types.Template{{}, {}}
 	for name, tt := range map[string]struct {
 		run  reporting.ScanRun
 		want bool
 	}{
-		"clean":              {reporting.ScanRun{Results: []*types.Result{silent, clean}}, true},
-		"neither":            {reporting.ScanRun{Results: []*types.Result{silent}}, false},
-		"clean, partial":     {reporting.ScanRun{Results: []*types.Result{clean}, Partial: true}, false},
-		"matched, cancelled": {reporting.ScanRun{Results: []*types.Result{matched, nil}, Cancelled: true}, true},
+		"clean":                           {reporting.ScanRun{Templates: two, Results: []*types.Result{silent, clean}, EveryTemplate: true}, true},
+		"neither":                         {reporting.ScanRun{Templates: one, Results: []*types.Result{silent}, EveryTemplate: true}, false},
+		"clean, partial":                  {reporting.ScanRun{Templates: one, Results: []*types.Result{clean}, EveryTemplate: true, Partial: true}, false},
+		"clean, templates may be missing": {reporting.ScanRun{Templates: one, Results: []*types.Result{clean}}, false},
+		"matched, cancelled":              {reporting.ScanRun{Results: []*types.Result{matched, nil}, Cancelled: true}, true},
 	} {
 		if got := shouldSubmitToAPI(agent, tt.run, ""); got != tt.want {
 			t.Errorf("%s: submit = %v, want %v", name, got, tt.want)
@@ -282,32 +287,161 @@ func TestShouldSubmitToAPI(t *testing.T) {
 	}
 }
 
-func TestScanLeavesOutLegacyWhenTemplatesMayBeMissing(t *testing.T) {
+// scanWithoutProof checks a scan that must not say what is clean: a safe host
+// sends nothing, and a vulnerable host still sends its finding.
+func (s *scanSetup) scanWithoutProof(t *testing.T) {
+	t.Helper()
+	s.write(t, "PermitRootLogin no\n")
+	if submitted, err := s.execute(context.Background(), "--all"); err != nil || submitted {
+		t.Errorf("safe host: submitted = %v, error = %v, want neither", submitted, err)
+	}
+	s.write(t, "PermitRootLogin yes\n")
+	if coverage, findings := s.scan(t, "--all"); coverage != nil || len(findings) == 0 {
+		t.Errorf("vulnerable host: want findings and no coverage, got %v and %v", findings, coverage)
+	}
+}
+
+// execute runs the command and says whether it started to submit a report.
+func (s *scanSetup) execute(ctx context.Context, args string) (submitted bool, err error) {
+	core, logs := observer.New(zap.InfoLevel)
+	agent := s.agent
+	agent.Logger = zap.New(core)
+	_, err = (&ScanCommand{}).Execute(ctx, agent, "", args)
+	return logs.FilterMessage("Submitting template results to REST API").Len() > 0, err
+}
+
+func TestScanWithFailedStepSendsNoCoverage(t *testing.T) {
+	setup := newScanSetup(t)
+	content := strings.Replace(setup.template("SSH-002"), setup.target, setup.target+".missing", 1)
+	setup.syncManifest(t, 2, map[string]string{
+		"SSH-001": setup.checksum("SSH-001"),
+		"SSH-002": fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(content))),
+	})
+	setup.sync(t, &pb.TemplateUpdate{TemplateId: "SSH-002", Content: content})
+	setup.scanWithoutProof(t)
+
+	// The same scan is complete once the file is there.
+	writeFile(t, setup.target+".missing", "PermitRootLogin no\n")
+	setup.write(t, "PermitRootLogin no\n")
+	if coverage, _ := setup.scan(t, "--all"); coverage == nil || len(coverage["clean_checks"].([]any)) != 2 {
+		t.Errorf("want two clean checks, got %v", coverage)
+	}
+}
+
+// hookFormatter calls a function in place of formatting scan results.
+type hookFormatter struct {
+	output.Formatter
+	hook func() error
+}
+
+func (f hookFormatter) FormatScanResults([]*types.Result, *output.ScanSummary) (string, error) {
+	return "", f.hook()
+}
+
+// whileFormatting replaces the JSON output for this test.
+func whileFormatting(t *testing.T, hook func() error) {
+	t.Helper()
+	original := output.MustGet(output.FormatJSON)
+	output.Register(output.FormatJSON, hookFormatter{original, hook})
+	t.Cleanup(func() { output.Register(output.FormatJSON, original) })
+}
+
+func TestScanSubmitsNothingWhenFormattingFails(t *testing.T) {
+	setup := newScanSetup(t)
+	failure := errors.New("cannot format")
+	whileFormatting(t, func() error { return failure })
+	for _, content := range []string{"PermitRootLogin yes\n", "PermitRootLogin no\n"} {
+		setup.write(t, content)
+		if submitted, err := setup.execute(context.Background(), "--all"); !errors.Is(err, failure) || submitted {
+			t.Errorf("%q: submitted = %v, error = %v", content, submitted, err)
+		}
+	}
+}
+
+func TestScanCancelledAfterTheTemplatesSendsNoCoverage(t *testing.T) {
+	setup := newScanSetup(t)
+	for _, tt := range []struct {
+		content string
+		submits bool
+	}{{"PermitRootLogin no\n", false}, {"PermitRootLogin yes\n", true}} {
+		setup.write(t, tt.content)
+		ctx, cancel := context.WithCancel(context.Background())
+		whileFormatting(t, func() error { cancel(); return nil })
+		submitted, err := setup.execute(ctx, "--all")
+		if err != nil || submitted != tt.submits {
+			t.Fatalf("%q: submitted = %v, error = %v", tt.content, submitted, err)
+		}
+		if submitted {
+			setup.expectFindingWithoutCoverage(t)
+		}
+	}
+}
+
+// The report is sent in the background, so a scan can also be cancelled there.
+func TestCancelledBeforeSendingSendsNoCoverage(t *testing.T) {
+	setup := newScanSetup(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	run := reporting.ScanRun{
+		Templates:     []*types.Template{{ID: "A"}, {ID: "B"}},
+		Results:       []*types.Result{{TemplateID: "A", Revision: "r", Clean: true}, {TemplateID: "B", Revision: "r", Matched: true}},
+		StartedAt:     time.Now(),
+		CompletedAt:   time.Now(),
+		EveryTemplate: true,
+	}
+	if !run.Complete() {
+		t.Fatal("the run must be complete before it is cancelled")
+	}
+	submitTemplateResultsToAPI(ctx, setup.agent, run, time.Second)
+	setup.expectFindingWithoutCoverage(t)
+
+	run.Templates, run.Results = run.Templates[:1], run.Results[:1]
+	submitTemplateResultsToAPI(ctx, setup.agent, run, time.Second) // returns after sending
+	select {
+	case report := <-setup.reports:
+		t.Errorf("a cancelled scan without findings sent %v", report)
+	default:
+	}
+}
+
+func (s *scanSetup) expectFindingWithoutCoverage(t *testing.T) {
+	t.Helper()
+	select {
+	case report := <-s.reports:
+		findings, _ := report["host"].(map[string]any)["vulnerabilities"].([]any)
+		if report["coverage"] != nil || len(findings) != 1 {
+			t.Errorf("want one finding and no coverage, got %v and %v", findings, report["coverage"])
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("no report was sent")
+	}
+}
+
+func TestScanSendsNoCoverageWhenTemplatesMayBeMissing(t *testing.T) {
 	tests := []struct {
 		name   string
-		args   string
 		change func(t *testing.T, setup *scanSetup)
 	}{
-		{"broken custom template", "--all", func(t *testing.T, setup *scanSetup) {
+		{"broken custom template", func(t *testing.T, setup *scanSetup) {
 			writeFile(t, filepath.Join(templateagent.GetCustomTemplatesPath(), "broken.yaml"), "id: [")
 		}},
-		{"template that did not arrive", "--all", func(t *testing.T, setup *scanSetup) {
+		{"template that did not arrive", func(t *testing.T, setup *scanSetup) {
 			setup.syncManifest(t, 2, map[string]string{"SSH-001": setup.checksum("SSH-001"), "SSH-002": setup.checksum("SSH-002")})
 		}},
-		{"incomplete manifest", "--all", func(t *testing.T, setup *scanSetup) {
+		{"incomplete manifest", func(t *testing.T, setup *scanSetup) {
 			setup.syncManifest(t, 2, map[string]string{"SSH-001": setup.checksum("SSH-001")})
 		}},
-		{"server has other content", "--all", func(t *testing.T, setup *scanSetup) {
+		{"server has other content", func(t *testing.T, setup *scanSetup) {
 			setup.syncManifest(t, 1, map[string]string{"SSH-001": setup.checksum("SSH-002")})
 		}},
-		{"manifest without checksum", "--all", func(t *testing.T, setup *scanSetup) {
+		{"manifest without checksum", func(t *testing.T, setup *scanSetup) {
 			setup.syncManifest(t, 1, map[string]string{"SSH-001": ""})
 		}},
-		{"template changed on disk", "--all", func(t *testing.T, setup *scanSetup) {
+		{"template changed on disk", func(t *testing.T, setup *scanSetup) {
 			path := filepath.Join(templateagent.GetStandardTemplatesPath(), "SSH-001.yaml")
 			writeFile(t, path, setup.template("SSH-001")+"# edited\n")
 		}},
-		{"other template folder", "--all", func(t *testing.T, setup *scanSetup) {
+		{"other template folder", func(t *testing.T, setup *scanSetup) {
 			dir := t.TempDir()
 			t.Setenv("SIRIUS_TEMPLATE_DIR", dir)
 			if err := os.Mkdir(filepath.Join(dir, "server"), 0700); err != nil {
@@ -320,10 +454,7 @@ func TestScanLeavesOutLegacyWhenTemplatesMayBeMissing(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			setup := newScanSetup(t)
 			tt.change(t, setup)
-			coverage, _ := setup.scan(t, tt.args)
-			if coverage["legacy"] != nil || len(coverage["clean_checks"].([]any)) != 1 {
-				t.Errorf("want one clean check and no legacy, got %v", coverage)
-			}
+			setup.scanWithoutProof(t)
 		})
 	}
 }

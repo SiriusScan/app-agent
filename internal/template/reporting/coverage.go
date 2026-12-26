@@ -67,20 +67,35 @@ type CoverageAnswer struct {
 type ScanRun struct {
 	Templates   []*types.Template
 	Results     []*types.Result // in the order of Templates
+	Errors      []error         // from running the templates, also of the workers
 	StartedAt   time.Time       // before the first template, straight from time.Now
 	CompletedAt time.Time       // after the last one
 	Cancelled   bool
 	Partial     bool // only selected templates were asked for
 
 	// EveryTemplate means Templates is known to hold every template that the
-	// agent and the server have, and that all their files loaded.
+	// agent and the server have, with the server's content, and that all their
+	// files loaded.
 	EveryTemplate bool
 }
 
-// Complete reports whether the run may say what is clean. A partial or cancelled
-// run may not, nor one that lost the result of a template.
+// Complete reports whether the run may say what is clean. It must have run every
+// template to its end: one missing template or result, one error or one timeout
+// is enough to say nothing, also about the templates that went well.
 func (r ScanRun) Complete() bool {
-	return !r.Partial && !r.Cancelled && !slices.Contains(r.Results, nil)
+	if r.Partial || r.Cancelled || !r.EveryTemplate || len(r.Errors) > 0 ||
+		len(r.Templates) == 0 || len(r.Results) != len(r.Templates) {
+		return false
+	}
+	for i, result := range r.Results {
+		if result == nil || r.Templates[i] == nil || result.TemplateID != r.Templates[i].ID || len(result.Errors) > 0 {
+			return false
+		}
+		if slices.ContainsFunc(result.Steps, func(step types.StepResult) bool { return step.Error != "" || step.Incomplete }) {
+			return false
+		}
+	}
+	return true
 }
 
 // BuildCoverage returns the coverage of a run, or nil if the run says nothing about what
@@ -133,9 +148,10 @@ func (c *Coverage) ForSend(now time.Time) *Coverage {
 }
 
 // legacyFindings returns the finding IDs for which every template that can
-// report them was run and is clean, found it, or has no step for this system.
+// report them is clean, found it, or has no step for this system. The run must be
+// complete.
 func legacyFindings(run ScanRun) []string {
-	if !run.EveryTemplate || len(run.Results) != len(run.Templates) || os.Getenv(scanRootEnv) != "" {
+	if os.Getenv(scanRootEnv) != "" {
 		return nil
 	}
 

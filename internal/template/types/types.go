@@ -209,6 +209,9 @@ type StepResult struct {
 	// Clean means the module saw the safe state in a complete evaluation
 	Clean bool `json:"clean,omitempty"`
 
+	// Incomplete means the step was stopped or could not look at everything
+	Incomplete bool `json:"incomplete,omitempty"`
+
 	// Evidence contains module-specific evidence data
 	Evidence map[string]interface{} `json:"evidence,omitempty"`
 

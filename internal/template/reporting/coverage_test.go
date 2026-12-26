@@ -2,6 +2,7 @@ package reporting
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -34,6 +35,15 @@ func cleanResult(id, findingID string) *types.Result {
 	return result
 }
 
+// templatesOf returns the templates behind results. They may not be legacy.
+func templatesOf(results []*types.Result) []*types.Template {
+	var templates []*types.Template
+	for _, result := range results {
+		templates = append(templates, stepTemplate(result.TemplateID, "version_cmd", nil))
+	}
+	return templates
+}
+
 func TestCoverageListsOnlyCleanChecks(t *testing.T) {
 	matched := resultOf("MATCHED", "CWE-1")
 	matched.Matched = true
@@ -46,20 +56,23 @@ func TestCoverageListsOnlyCleanChecks(t *testing.T) {
 			cleanResult("", "CWE-1"), cleanResult("bad\nname", "CWE-1"), cleanResult("x ", "CWE-1"),
 			cleanResult(strings.Repeat("x", 192), "CWE-1"), // 201 characters with "template:"
 		},
-		StartedAt:   started,
-		CompletedAt: started.Add(time.Second),
+		StartedAt:     started,
+		CompletedAt:   started.Add(time.Second),
+		EveryTemplate: true,
 	}
+	run.Templates = templatesOf(run.Results)
 
 	got := BuildCoverage(run, "web-01", "agent:web-01")
 	want := []CleanCheck{{Check: Check{ID: "template:SSH-001", Revision: testRevision, Context: "agent:web-01"}}}
 	if !reflect.DeepEqual(got.CleanChecks, want) {
 		t.Errorf("clean checks = %+v, want %+v", got.CleanChecks, want)
 	}
-	if !got.StartedAt.Equal(started) || !got.CompletedAt.Equal(started.Add(time.Second)) || got.Legacy != nil {
+	if !got.StartedAt.Equal(started) || !got.CompletedAt.Equal(started.Add(time.Second)) {
 		t.Errorf("unexpected coverage: %+v", got)
 	}
 
-	run.Results = nil
+	run.Results = []*types.Result{matched}
+	run.Templates = templatesOf(run.Results)
 	if data, _ := json.Marshal(BuildCoverage(run, "web-01", "agent:web-01")); !strings.Contains(string(data), `"clean_checks":[]`) {
 		t.Errorf("clean_checks must be an empty list: %s", data)
 	}
@@ -70,13 +83,29 @@ func TestCoverageListsOnlyCleanChecks(t *testing.T) {
 
 func TestIncompleteRunHasNoCoverage(t *testing.T) {
 	for name, change := range map[string]func(run *ScanRun){
-		"partial":     func(run *ScanRun) { run.Partial = true },
-		"cancelled":   func(run *ScanRun) { run.Cancelled = true },
-		"lost result": func(run *ScanRun) { run.Results = append(run.Results, nil) },
+		"partial":                  func(run *ScanRun) { run.Partial = true },
+		"cancelled":                func(run *ScanRun) { run.Cancelled = true },
+		"lost result":              func(run *ScanRun) { run.Results[1] = nil },
+		"no result":                func(run *ScanRun) { run.Results = run.Results[:1] },
+		"other result":             func(run *ScanRun) { run.Results[1] = resultOf("OTHER", "CWE-1") },
+		"no templates":             func(run *ScanRun) { run.Templates, run.Results = nil, nil },
+		"templates may be missing": func(run *ScanRun) { run.EveryTemplate = false },
+		"worker error":             func(run *ScanRun) { run.Errors = []error{errors.New("worker 0 panicked")} },
+		"template error":           func(run *ScanRun) { run.Results[1].Errors = []string{"step 0: file not found"} },
+		"step error":               func(run *ScanRun) { run.Results[1].Steps[0].Error = "file not found" },
+		"step incomplete":          func(run *ScanRun) { run.Results[1].Steps[0].Incomplete = true },
+		"match with a step error": func(run *ScanRun) {
+			run.Results[1].Matched = true
+			run.Results[1].Steps[0].Error = "file not found"
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			started := time.Now()
-			run := ScanRun{Results: []*types.Result{cleanResult("SSH-001", "CWE-250")}, StartedAt: started, CompletedAt: started}
+			run := ScanRun{
+				Results:   []*types.Result{cleanResult("SSH-001", "CWE-250"), resultOf("SSH-002", "CWE-1")},
+				StartedAt: started, CompletedAt: started, EveryTemplate: true,
+			}
+			run.Templates = templatesOf(run.Results)
 			if BuildCoverage(run, "web-01", "agent:web-01") == nil {
 				t.Fatal("the complete run must have coverage")
 			}
@@ -93,6 +122,8 @@ func TestLegacyFindings(t *testing.T) {
 	matched.Matched = true
 	notHere := resultOf("B", "CWE-1")
 	notHere.Steps = nil
+	notHereA := resultOf("A", "CWE-1")
+	notHereA.Steps = nil
 
 	tests := []struct {
 		name   string
@@ -104,8 +135,7 @@ func TestLegacyFindings(t *testing.T) {
 		{"other one has no step here", func(run *ScanRun) { run.Results[1] = notHere }, true},
 		{"other one is not clean", func(run *ScanRun) { run.Results[1] = resultOf("B", "CWE-1") }, false},
 		{"other finding is not clean", func(run *ScanRun) { run.Results[1] = resultOf("B", "CWE-2") }, true},
-		{"nothing is clean", func(run *ScanRun) { run.Results = []*types.Result{notHere, notHere} }, false},
-		{"templates may be missing", func(run *ScanRun) { run.EveryTemplate = false }, false},
+		{"nothing is clean", func(run *ScanRun) { run.Results = []*types.Result{notHereA, notHere} }, false},
 		{"version_cmd", func(run *ScanRun) { run.Templates[1] = stepTemplate("B", "version_cmd", nil) }, false},
 		{"relative path", func(run *ScanRun) {
 			run.Templates[1] = stepTemplate("B", "file_content", map[string]any{"path": "$HOME/.docker/config.json"})
@@ -144,7 +174,10 @@ func TestLegacyFindings(t *testing.T) {
 func TestForSend(t *testing.T) {
 	// Built as in a scan, so that a lost monotonic reading shows here.
 	started := time.Now()
-	cov := BuildCoverage(ScanRun{StartedAt: started, CompletedAt: started}, "web-01", "agent:web-01")
+	results := []*types.Result{cleanResult("SSH-001", "CWE-250")}
+	cov := BuildCoverage(ScanRun{
+		Templates: templatesOf(results), Results: results, EveryTemplate: true, StartedAt: started, CompletedAt: started,
+	}, "web-01", "agent:web-01")
 	if cov == nil {
 		t.Fatal("no coverage")
 	}

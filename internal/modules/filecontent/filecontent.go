@@ -142,10 +142,13 @@ func (m *FileContentModule) Execute(ctx context.Context, config modules.StepConf
 		}
 	}
 
+	clean := !matched && statErr == nil && filepath.IsAbs(path) && isClean(config, string(content), multiline)
+	stopped := matchCtx.Err() != nil
 	return &modules.Result{
-		Matched:  matched,
-		Clean:    !matched && statErr == nil && filepath.IsAbs(path) && isClean(config, string(content), multiline) && matchCtx.Err() == nil,
-		Evidence: evidence,
+		Matched:    matched,
+		Clean:      clean && !stopped,
+		Incomplete: stopped,
+		Evidence:   evidence,
 	}, nil
 }
 
@@ -279,4 +282,3 @@ func init() {
 		panic(fmt.Sprintf("failed to register file_content module: %v", err))
 	}
 }
-

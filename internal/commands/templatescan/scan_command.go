@@ -57,7 +57,8 @@ func (c *ScanCommand) Execute(ctx context.Context, agentInfo commands.AgentInfo,
 	// Discover templates
 	var templates []*types.Template
 	var discoveryErrors []error
-	everyTemplate := false
+	allLoaded := false
+	templateDir := ""
 
 	if config.TemplateID != "" {
 		template, err := loadTemplateByID(ctx, agentInfo.Logger, config.TemplateID)
@@ -114,7 +115,11 @@ func (c *ScanCommand) Execute(ctx context.Context, agentInfo commands.AgentInfo,
 
 		var loadErrors []error
 		templates, loadErrors = manager.DiscoverTemplatesWithErrors(ctx)
-		everyTemplate = len(loadErrors) == 0 && hasServerTemplates(manager.GetStoragePath(), templates)
+		allLoaded = len(loadErrors) == 0
+		templateDir = manager.GetStoragePath()
+		for _, loadError := range loadErrors {
+			agentInfo.Logger.Warn("Not all templates can be used, so this scan resolves no findings", zap.Error(loadError))
+		}
 
 		if len(templates) == 0 {
 			return "", fmt.Errorf("no templates available. Try installing templates in %s or use --directory", manager.GetStoragePath())
@@ -143,14 +148,23 @@ func (c *ScanCommand) Execute(ctx context.Context, agentInfo commands.AgentInfo,
 	completedTime := time.Now()
 	executionTime := completedTime.Sub(startTime)
 
+	// Build output using the output package. Nothing is submitted if this fails,
+	// because the command then reports a failed scan.
+	outputStr, err := c.generateOutput(results, discoveryErrors, execErrors, executionTime, config)
+	if err != nil {
+		return "", err
+	}
+
+	// The server may have sent a new manifest or cancelled the scan until now.
 	run := reporting.ScanRun{
 		Templates:     templates,
 		Results:       results,
+		Errors:        execErrors,
 		StartedAt:     startTime,
 		CompletedAt:   completedTime,
 		Cancelled:     ctx.Err() != nil,
 		Partial:       config.TemplateID != "" || config.TemplatePath != "" || config.Directory != "" || config.TemplateFilter != "",
-		EveryTemplate: everyTemplate,
+		EveryTemplate: allLoaded && hasServerTemplates(templateDir, templates),
 	}
 
 	// Submit to REST API if enabled and we have matched or clean results (standalone / DB persistence).
@@ -158,12 +172,6 @@ func (c *ScanCommand) Execute(ctx context.Context, agentInfo commands.AgentInfo,
 	if shouldSubmitToAPI(agentInfo, run, config.ScanID) {
 		agentInfo.Logger.Info("Submitting template results to REST API")
 		go submitTemplateResultsToAPI(ctx, agentInfo, run, executionTime)
-	}
-
-	// Build output using the output package
-	outputStr, err := c.generateOutput(results, discoveryErrors, execErrors, executionTime, config)
-	if err != nil {
-		return "", err
 	}
 
 	// If this is a coordinated scan, wrap the output with scan metadata
@@ -534,6 +542,15 @@ func submitTemplateResultsToAPI(
 	}
 
 	// 7. Submit to API with enhanced data
+	// Collecting the data above takes time. A scan cancelled meanwhile still
+	// reports what it found, but not what is clean.
+	if ctx.Err() != nil {
+		run.Cancelled = true
+		if len(vulns) == 0 {
+			agentInfo.Logger.Info("Scan was cancelled and found nothing, so no report is sent")
+			return
+		}
+	}
 	apiCtx := context.Background() // Use background context for async call
 
 	var coverageAnswer reporting.CoverageAnswer

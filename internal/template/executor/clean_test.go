@@ -25,6 +25,10 @@ func init() {
 		"test_clean_and_matched": func(context.Context) *modules.Result { return &modules.Result{Clean: true, Matched: true} },
 		"test_clean_and_error":   func(context.Context) *modules.Result { return &modules.Result{Clean: true, Error: "failed"} },
 		"test_step_panic":        func(context.Context) *modules.Result { panic("broken module") },
+		"test_match_too_late": func(ctx context.Context) *modules.Result {
+			<-ctx.Done()
+			return &modules.Result{Matched: true}
+		},
 		"test_clean_too_late": func(ctx context.Context) *modules.Result {
 			<-ctx.Done()
 			return &modules.Result{Clean: true}
@@ -77,6 +81,21 @@ func TestTemplateClean(t *testing.T) {
 					t.Errorf("clean=%v, want %v: %+v", result.Clean, tt.clean, result.Steps)
 				}
 			})
+		}
+	}
+}
+
+// A timeout must be visible, but not as an error: that would change the match.
+func TestStepTimeoutIsIncomplete(t *testing.T) {
+	for name, want := range map[string]bool{"test_clean": false, "test_match": false, "test_clean_too_late": true, "test_match_too_late": true} {
+		template := &types.Template{ID: "T", Detection: types.DetectionConfig{Steps: []types.DetectionStep{{Type: name}}}}
+		result, err := NewWithTimeout(200*time.Millisecond).ExecuteTemplate(context.Background(), template)
+		if err != nil {
+			t.Fatal(err)
+		}
+		step := result.Steps[0]
+		if step.Incomplete != want || step.Error != "" || result.Matched != strings.HasPrefix(name, "test_match") {
+			t.Errorf("%s: %+v", name, result)
 		}
 	}
 }

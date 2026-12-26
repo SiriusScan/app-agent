@@ -47,6 +47,34 @@ func TestCommandVersionClean(t *testing.T) {
 	}
 }
 
+func TestCommandThatDidNotRunIsIncomplete(t *testing.T) {
+	for _, tt := range []struct {
+		script     string
+		config     modules.StepConfig
+		matched    bool
+		incomplete bool
+	}{
+		{"echo SAFE", modules.StepConfig{}, false, false},
+		{"echo SAFE; exit 1", modules.StepConfig{}, false, false},
+		{"/missing/program", modules.StepConfig{}, false, true},
+		{"/missing/program", modules.StepConfig{"exit_code": 0}, false, true},
+		{"echo SAFE; exit 127", modules.StepConfig{"exit_code": 127}, false, false},
+		{"echo SAFE; kill -9 $$", modules.StepConfig{}, false, true},
+		{"echo BAD; kill -9 $$", modules.StepConfig{}, true, true},
+	} {
+		tt.config["command"] = []string{"/bin/sh", "-c", tt.script}
+		tt.config["regex"] = "BAD"
+		tt.config["clean_regex"] = "SAFE"
+		result, err := (&CommandVersionModule{}).Execute(context.Background(), tt.config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Matched != tt.matched || result.Incomplete != tt.incomplete || result.Clean && tt.incomplete {
+			t.Errorf("%s: got %+v", tt.script, result)
+		}
+	}
+}
+
 func TestCommandWithoutAbsolutePathIsNotClean(t *testing.T) {
 	t.Chdir("/bin")
 	for _, command := range []string{"sh", "./sh"} {
