@@ -1,36 +1,24 @@
 package agent
 
 import (
-	"context"
 	"testing"
 
 	"github.com/SiriusScan/app-agent/internal/config"
-	pb "github.com/SiriusScan/app-agent/proto/hello"
 	"go.uber.org/zap"
 )
 
-type enrollmentStream struct {
-	pb.HelloService_ConnectStreamClient
-	sent []*pb.AgentMessage
-}
-
-func (s *enrollmentStream) Send(msg *pb.AgentMessage) error { s.sent = append(s.sent, msg); return nil }
-
 func TestEnrollmentCredentialOnlySentWithoutToken(t *testing.T) {
-	cfg := &config.AgentConfig{AgentID: "agent", EnrollmentCredential: "synthetic-credential"}
-	stream := &enrollmentStream{}
-	agent := &Agent{config: cfg, logger: zap.NewNop(), transport: &grpcTransport{stream: stream}}
-	if err := agent.sendAuthenticatedHeartbeat(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if stream.sent[0].GetEnrollmentCredential() != "synthetic-credential" || stream.sent[0].GetAuthToken() != "" {
+	agent := NewAgent(&config.AgentConfig{AgentID: "agent", EnrollmentCredential: "synthetic-credential"}, zap.NewNop())
+	first := agent.authMessage()
+	if first.GetEnrollmentCredential() != "synthetic-credential" || first.GetAuthToken() != "" {
 		t.Fatal("missing enrollment credential")
 	}
-	agent.authToken = "synthetic-token"
-	if err := agent.sendAuthenticatedHeartbeat(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if stream.sent[1].GetEnrollmentCredential() != "" || stream.sent[1].GetAuthToken() != "synthetic-token" {
+	agent.token.value = "synthetic-token"
+	again := agent.authMessage()
+	if again.GetEnrollmentCredential() != "" || again.GetAuthToken() != "synthetic-token" {
 		t.Fatal("credential sent on reconnect")
+	}
+	if agent.heartbeatMessage().GetAuthToken() != "" {
+		t.Fatal("token repeated in a later heartbeat")
 	}
 }

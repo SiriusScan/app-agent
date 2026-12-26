@@ -282,13 +282,12 @@ func newTestServerWithAgent(logger *zap.Logger) (*Server, *recordingAgentStream)
 	stream := &recordingAgentStream{}
 	syncCtx, syncCancel := context.WithCancel(context.Background())
 	srv := &Server{
-		logger:          logger,
-		config:          &config.ServerConfig{},
-		agents:          map[string]*agentConn{"agent-1": newAgentConn(stream)},
-		commands:        make(map[string]*CommandStatus),
-		pendingCommands: make(map[string]string),
-		syncCtx:         syncCtx,
-		syncCancel:      syncCancel,
+		logger:     logger,
+		config:     &config.ServerConfig{},
+		agents:     map[string]*agentConn{"agent-1": newAgentConn(stream)},
+		commands:   make(map[string]*CommandStatus),
+		syncCtx:    syncCtx,
+		syncCancel: syncCancel,
 	}
 	return srv, stream
 }
@@ -896,7 +895,6 @@ func TestBlockedAgentDoesNotHoldRepoLockOrHangStop(t *testing.T) {
 		config:             &config.ServerConfig{TemplateSyncInterval: "1h", TemplateAutoSync: "true"},
 		agents:             map[string]*agentConn{"stalled": newAgentConn(stalledStream), "healthy": newAgentConn(healthyStream)},
 		commands:           make(map[string]*CommandStatus),
-		pendingCommands:    make(map[string]string),
 		syncCtx:            syncCtx,
 		syncCancel:         syncCancel,
 		agentNotifyTimeout: 80 * time.Millisecond,
@@ -986,10 +984,9 @@ func TestBlockedAgentDoesNotHoldRepoLockOrHangStop(t *testing.T) {
 		},
 	}
 	serSrv := &Server{
-		logger:          zap.NewNop(),
-		agents:          map[string]*agentConn{"a": newAgentConn(serStream)},
-		commands:        make(map[string]*CommandStatus),
-		pendingCommands: make(map[string]string),
+		logger:   zap.NewNop(),
+		agents:   map[string]*agentConn{"a": newAgentConn(serStream)},
+		commands: make(map[string]*CommandStatus),
 	}
 	var wg sync.WaitGroup
 	for i := 0; i < 6; i++ {

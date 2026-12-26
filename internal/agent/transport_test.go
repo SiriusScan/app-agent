@@ -113,15 +113,16 @@ func TestGRPCTransportServerAuthentication(t *testing.T) {
 		name                                                    string
 		certFile, keyFile, caFile, serverName                   string
 		plaintextServer, insecureClient, legacyServer, succeeds bool
+		class                                                   FailureClass
 	}{
 		{name: "default TLS verifies target IP", certFile: certFile, keyFile: keyFile, caFile: caFile, succeeds: true},
 		{name: "explicit DNS identity", certFile: dnsCert, keyFile: dnsKey, caFile: dnsCA, serverName: "engine.test", succeeds: true},
-		{name: "wrong hostname", certFile: certFile, keyFile: keyFile, caFile: caFile, serverName: "impostor.test"},
-		{name: "missing IP SAN", certFile: dnsCert, keyFile: dnsKey, caFile: dnsCA},
-		{name: "untrusted CA", certFile: certFile, keyFile: keyFile, caFile: unrelatedCA},
-		{name: "system roots reject test CA", certFile: certFile, keyFile: keyFile},
-		{name: "expired certificate", certFile: expiredCert, keyFile: expiredKey, caFile: expiredCA},
-		{name: "no downgrade to plaintext", caFile: caFile, plaintextServer: true},
+		{name: "wrong hostname", certFile: certFile, keyFile: keyFile, caFile: caFile, serverName: "impostor.test", class: FailureCertificate},
+		{name: "missing IP SAN", certFile: dnsCert, keyFile: dnsKey, caFile: dnsCA, class: FailureCertificate},
+		{name: "untrusted CA", certFile: certFile, keyFile: keyFile, caFile: unrelatedCA, class: FailureCertificate},
+		{name: "system roots reject test CA", certFile: certFile, keyFile: keyFile, class: FailureCertificate},
+		{name: "expired certificate", certFile: expiredCert, keyFile: expiredKey, caFile: expiredCA, class: FailureCertificate},
+		{name: "no downgrade to plaintext", caFile: caFile, plaintextServer: true, class: FailureCertificate},
 		{name: "no downgrade to TLS 1.1", certFile: certFile, keyFile: keyFile, caFile: caFile, legacyServer: true},
 		{name: "explicit loopback development", plaintextServer: true, insecureClient: true, succeeds: true},
 		{name: "TLS server rejects plaintext", certFile: certFile, keyFile: keyFile, insecureClient: true},
@@ -186,6 +187,16 @@ func TestGRPCTransportServerAuthentication(t *testing.T) {
 			if tc.succeeds && service.calls.Load() != 1 {
 				t.Fatal("authenticated request did not reach server")
 			}
+			if !tc.succeeds {
+				cfg.AuthToken = "synthetic-token"
+				end := NewAgent(cfg, zap.NewNop()).RunSession(ctx)
+				if end.Class != tc.class || end.Uptime != 0 {
+					t.Fatalf("session class %d uptime %s, want class %d: %v", end.Class, end.Uptime, tc.class, end.Err)
+				}
+				if service.calls.Load() != 0 {
+					t.Fatal("unauthenticated peer received the token")
+				}
+			}
 			if tc.succeeds && !tc.plaintextServer && service.tlsVersion.Load() < tls.VersionTLS12 {
 				t.Fatal("TLS below 1.2 negotiated")
 			}
@@ -199,7 +210,7 @@ func TestGRPCTransportRejectsConfigurationBeforeConnecting(t *testing.T) {
 	if err := transport.Connect(cfg); err == nil {
 		t.Fatal("remote plaintext must fail before connecting")
 	}
-	if transport.conn != nil || transport.client != nil {
+	if transport.conn != nil {
 		t.Fatal("client initialized with invalid transport")
 	}
 }

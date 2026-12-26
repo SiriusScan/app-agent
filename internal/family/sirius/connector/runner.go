@@ -2,169 +2,111 @@ package connector
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"sync"
 	"time"
 
 	"github.com/SiriusScan/app-agent/internal/agent"
 	"github.com/SiriusScan/app-agent/internal/config"
 	"github.com/SiriusScan/app-agent/internal/repository"
-	templateagent "github.com/SiriusScan/app-agent/internal/template/agent"
 	"go.uber.org/zap"
 )
 
-type Runner struct {
-	logger          *zap.Logger
-	cfg             *config.AgentConfig
-	agent           *agent.Agent
-	repoIntegration *repository.RepositoryIntegration
-	syncManager     *templateagent.AgentSyncManager
-	baseCtx         context.Context
-	cancel          context.CancelFunc
-	errCh           chan error
+// shutdownGrace is how long a cancelled command may take to stop. The process
+// exits afterwards even if the command ignores the cancellation.
+const shutdownGrace = 3 * time.Second
 
-	mu       sync.RWMutex
-	lastErr  error
-	started  bool
-	starting bool
+// Runner keeps one agent connected to its server.
+type Runner struct {
+	logger *zap.Logger
+	cfg    *config.AgentConfig
+	// wait pauses between sessions and returns false when ctx ended.
+	wait func(ctx context.Context, delay time.Duration) bool
 }
 
 func NewRunner(cfg *config.AgentConfig, logger *zap.Logger) *Runner {
-	return &Runner{
-		logger: logger,
-		cfg:    cfg,
-		errCh:  make(chan error, 1),
+	return &Runner{logger: logger, cfg: cfg, wait: wait}
+}
+
+func wait(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
-func (r *Runner) Start(ctx context.Context) error {
-	r.mu.Lock()
-	if r.started || r.starting {
-		r.mu.Unlock()
-		return nil
-	}
-	r.starting = true
-	r.mu.Unlock()
-	defer func() {
-		r.mu.Lock()
-		r.starting = false
-		r.mu.Unlock()
-	}()
-
-	// Use a long-lived background context for the Sirius HelloService stream so
-	// it is not torn down when the caller's bootstrap context is canceled.
-	runCtx, cancel := context.WithCancel(context.Background())
+// Run connects to the server and reconnects whenever the connection ends, until
+// ctx is cancelled; then it returns nil. It returns an error only for a local
+// configuration that can never work.
+func (r *Runner) Run(ctx context.Context) error {
 	a := agent.NewAgent(r.cfg, r.logger)
-	if err := a.Connect(runCtx); err != nil {
-		cancel()
+	if err := a.CheckTransport(); err != nil {
 		return err
 	}
 
-	repoIntegration := repository.NewRepositoryIntegration(r.logger)
-	if err := repoIntegration.Initialize(runCtx, r.cfg.AgentID, r.cfg.ServerAddress); err != nil {
-		r.logger.Warn("Failed to initialize repository integration", zap.Error(err))
+	templates := repository.NewRepositoryIntegration(r.logger)
+	if err := templates.Initialize(ctx, r.cfg.AgentID, r.cfg.ServerAddress); err != nil {
+		r.logger.Warn("Failed to initialize template cache; templates are not synchronized", zap.Error(err))
 	} else {
-		if syncManager := repoIntegration.GetSyncManager(); syncManager != nil {
-			syncManager.SetGRPCStream(a.GetStream())
-			syncManager.SetStreamSendFunc(a.StreamSend)
-			a.SetSyncManager(syncManager)
-			r.syncManager = syncManager
-			r.scheduleInitialSync(runCtx, syncManager)
-		}
+		a.SetSyncManager(templates.GetSyncManager())
 	}
 
-	r.mu.Lock()
-	r.baseCtx = ctx
-	r.cancel = cancel
-	r.agent = a
-	r.repoIntegration = repoIntegration
-	r.started = true
-	r.lastErr = nil
-	r.mu.Unlock()
-
+	commandsDone := make(chan struct{})
 	go func() {
-		err := a.WaitForCommands(runCtx)
-		if err != nil && !errors.Is(err, context.Canceled) {
-			r.mu.Lock()
-			r.lastErr = err
-			r.mu.Unlock()
-		}
-		select {
-		case r.errCh <- err:
-		default:
-		}
+		defer close(commandsDone)
+		a.RunCommands(ctx)
 	}()
 
-	return nil
-}
+	r.keepConnected(ctx, a)
 
-func (r *Runner) Stop() error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if !r.started {
-		return nil
-	}
-	if r.cancel != nil {
-		r.cancel()
-	}
-
-	r.started = false
-	if r.agent != nil {
-		return r.agent.Close()
+	select {
+	case <-commandsDone:
+	case <-time.After(shutdownGrace):
+		r.logger.Warn("The running command did not stop in time; exiting without it")
 	}
 	return nil
 }
 
-func (r *Runner) Reconnect(ctx context.Context) error {
-	if err := r.Stop(); err != nil {
-		return err
-	}
-	return r.Start(ctx)
-}
-
-func (r *Runner) Errors() <-chan error {
-	return r.errCh
-}
-
-func (r *Runner) SyncNow(ctx context.Context) error {
-	r.mu.RLock()
-	syncManager := r.syncManager
-	r.mu.RUnlock()
-	if syncManager == nil {
-		return fmt.Errorf("sync manager not initialized")
-	}
-	return syncManager.SyncFromServer(ctx)
-}
-
-func (r *Runner) Status() map[string]interface{} {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	status := map[string]interface{}{
-		"agent_id":         r.cfg.AgentID,
-		"server_address":   r.cfg.ServerAddress,
-		"started":          r.started,
-		"has_sync_manager": r.syncManager != nil,
-	}
-	if r.lastErr != nil {
-		status["last_error"] = r.lastErr.Error()
-	}
-	return status
-}
-
-func (r *Runner) scheduleInitialSync(ctx context.Context, syncManager *templateagent.AgentSyncManager) {
-	go func() {
-		time.Sleep(3 * time.Second)
-		syncCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		defer cancel()
-
-		r.logger.Info("Requesting initial template sync from server")
-		if err := syncManager.SyncFromServer(syncCtx); err != nil {
-			r.logger.Warn("Initial template sync failed (will retry on next sync)", zap.Error(err))
+func (r *Runner) keepConnected(ctx context.Context, a *agent.Agent) {
+	var delays backoff
+	lastAdvice := ""
+	for {
+		r.logger.Info("Connecting to server", zap.String("address", r.cfg.ServerAddress))
+		end := a.RunSession(ctx)
+		if ctx.Err() != nil {
 			return
 		}
-		r.logger.Info("Initial template sync request sent successfully")
-	}()
+		if end.Uptime > 0 {
+			lastAdvice = ""
+		}
+		if end.Uptime >= stableAfter {
+			delays.reset()
+		}
+
+		if !end.Class.NeedsOperator() {
+			delay := delays.next()
+			r.logger.Warn("Not connected to the server; reconnecting",
+				zap.Duration("retry_in", delay.Round(time.Millisecond)), zap.Error(end.Err))
+			lastAdvice = ""
+			if !r.wait(ctx, delay) {
+				return
+			}
+			continue
+		}
+
+		delay := delays.slow()
+		retry := zap.Duration("retry_in", delay.Round(time.Second))
+		if advice := a.Advice(end.Class); advice != lastAdvice {
+			r.logger.Error(advice, retry, zap.Error(end.Err))
+			lastAdvice = advice
+		} else {
+			r.logger.Warn("Still "+end.Class.String()+"; see the earlier error", retry)
+		}
+		if !r.wait(ctx, delay) {
+			return
+		}
+		a.ReloadToken()
+	}
 }

@@ -426,9 +426,16 @@ func (tm *ServerTemplateManager) pushToAgents(ctx context.Context, template *typ
 	command := "internal:template sync"
 
 	// Send sync command to all connected agents
+	// The lock is not held while sending: SendCommandToAgent takes it again, which
+	// would deadlock with a waiting connection.
 	tm.server.agentsMutex.RLock()
 	agentCount := len(tm.server.agents)
+	agentIDs := make([]string, 0, agentCount)
 	for agentID := range tm.server.agents {
+		agentIDs = append(agentIDs, agentID)
+	}
+	tm.server.agentsMutex.RUnlock()
+	for _, agentID := range agentIDs {
 		// Use the existing command sending mechanism
 		if err := tm.server.SendCommandToAgent(agentID, command); err != nil {
 			tm.logger.Error("Failed to send template sync command to agent",
@@ -441,7 +448,6 @@ func (tm *ServerTemplateManager) pushToAgents(ctx context.Context, template *typ
 				zap.String("template_id", template.ID))
 		}
 	}
-	tm.server.agentsMutex.RUnlock()
 
 	tm.logger.Info("Template push completed",
 		zap.String("template_id", template.ID),

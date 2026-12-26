@@ -49,7 +49,7 @@ func commandReplyTestServer(streams map[string]pb.HelloService_ConnectStreamServ
 		agents[id] = newAgentConn(stream)
 	}
 	return &Server{
-		logger: zap.NewNop(), agents: agents, pendingCommands: map[string]string{},
+		logger: zap.NewNop(), agents: agents,
 		commandReplyPublisher: capture.publish,
 	}, capture
 }
@@ -181,6 +181,7 @@ func TestCommandACKFollowsStreamOutcome(t *testing.T) {
 		}}
 		server, output := commandReplyTestServer(map[string]pb.HelloService_ConnectStreamServer{"online": stream})
 		capture = output
+		conn := server.agents["online"]
 		server.processQueueCommand(commandReplyJSON(t, correlatedCommand(exactTemplateCommand("online"), "only-request")))
 		replies := capture.snapshot()
 		if len(replies) != 1 {
@@ -196,7 +197,7 @@ func TestCommandACKFollowsStreamOutcome(t *testing.T) {
 		if envelope.CorrelationID != "only-request" || envelope.Response.Success == fails {
 			t.Fatalf("incorrect ACK: %+v", envelope)
 		}
-		if fails && len(server.pendingCommands) != 0 {
+		if fails && len(conn.pending) != 0 {
 			t.Fatal("failed send left pending mapping")
 		}
 	}

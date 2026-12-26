@@ -104,7 +104,7 @@ func testMerge(t *testing.T, f *fakeScanStateStore, agent string, exit int32) *a
 	s := &Server{logger: zap.NewNop()}
 	merged, err := s.mergeAgentScanState(context.Background(), f, agent, "scan-a",
 		&pb.CommandResult{ExitCode: exit, Error: "test failure"}, "", agent,
-		[]goapistore.VulnerabilitySummary{{ID: "finding-" + agent, ScanSource: "agent", AgentID: agent}})
+		[]goapistore.VulnerabilitySummary{{ID: "finding-" + agent, ScanSource: "agent", AgentID: agent}}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +183,7 @@ func TestAgentScanMergeRejectsInvalidStateAndInput(t *testing.T) {
 	for _, raw := range []string{"not-base64", base64Encode([]byte("null")), base64Encode([]byte("{")), base64Encode([]byte("[]"))} {
 		f := &fakeScanStateStore{values: map[string]string{"currentScan": raw}}
 		s := &Server{logger: zap.NewNop()}
-		if _, err := s.mergeAgentScanState(context.Background(), f, "192.0.2.1", "scan-a", &pb.CommandResult{}, "", "192.0.2.1", nil); err == nil {
+		if _, err := s.mergeAgentScanState(context.Background(), f, "192.0.2.1", "scan-a", &pb.CommandResult{}, "", "192.0.2.1", nil, true); err == nil {
 			t.Fatalf("invalid state accepted: %q", raw)
 		}
 		if f.writes != 0 {
@@ -192,10 +192,10 @@ func TestAgentScanMergeRejectsInvalidStateAndInput(t *testing.T) {
 	}
 	s := &Server{logger: zap.NewNop()}
 	f := &fakeScanStateStore{values: map[string]string{"currentScan": testScan(t, "running", "192.0.2.1")}}
-	if _, err := s.mergeAgentScanState(context.Background(), f, "192.0.2.1", "", &pb.CommandResult{}, "", "", nil); err == nil {
+	if _, err := s.mergeAgentScanState(context.Background(), f, "192.0.2.1", "", &pb.CommandResult{}, "", "", nil, true); err == nil {
 		t.Fatal("empty scan ID accepted")
 	}
-	if _, err := s.mergeAgentScanState(context.Background(), f, "192.0.2.1", "scan-a", nil, "", "", nil); err == nil {
+	if _, err := s.mergeAgentScanState(context.Background(), f, "192.0.2.1", "scan-a", nil, "", "", nil, true); err == nil {
 		t.Fatal("nil result accepted")
 	}
 	if f.reads != 0 {
@@ -276,7 +276,7 @@ func TestAgentScanConcurrentCallbacksKeepBothResults(t *testing.T) {
 		go func(id string) {
 			defer wg.Done()
 			merged, err := s.mergeAgentScanState(context.Background(), f, id, "scan-a", &pb.CommandResult{}, "", id,
-				[]goapistore.VulnerabilitySummary{{ID: id, ScanSource: "agent", AgentID: id}})
+				[]goapistore.VulnerabilitySummary{{ID: id, ScanSource: "agent", AgentID: id}}, true)
 			if err != nil || merged == nil {
 				t.Errorf("callback failed: %v", err)
 			}
@@ -444,5 +444,39 @@ func TestAgentScanProjectionPreservesLargerExpectedRoster(t *testing.T) {
 	status := readProjection(t, f)
 	if status["status"] != "running" || status["completedAgents"] != float64(2) || status["totalAgents"] != float64(1000000000) {
 		t.Fatalf("expected roster lost: %+v", status)
+	}
+}
+
+func TestScanWritesKeepUnknownFieldsOfFindings(t *testing.T) {
+	const raw = `{"id":"scan-a","status":"running","targets":["192.0.2.0/24"],` +
+		`"hosts":[{"id":"192.0.2.9","ip":"192.0.2.9","future_field":{"a":1}}],` +
+		`"vulnerabilities":[{"id":"CVE-1","host_id":"192.0.2.9","port":443,"protocol":"tcp","service_info":"nginx"}],` +
+		`"sub_scans":{"agent":{"type":"agent","enabled":true,"status":"running","metadata":{"dispatched_agents":["web-01"]}}}}`
+	state := &fakeScanStateStore{values: map[string]string{"currentScan": base64Encode([]byte(raw))}}
+	s := &Server{logger: zap.NewNop()}
+	merged, err := s.mergeAgentScanState(t.Context(), state, "web-01", "scan-a", &pb.CommandResult{}, "web-01", "192.0.2.9",
+		[]goapistore.VulnerabilitySummary{{ID: "CVE-2", ScanSource: "agent", AgentID: "web-01"}}, true)
+	if err != nil || merged == nil {
+		t.Fatalf("result not merged: %v", err)
+	}
+	data, err := base64Decode(state.value("currentScan"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scan struct {
+		Hosts           []map[string]any `json:"hosts"`
+		Vulnerabilities []map[string]any `json:"vulnerabilities"`
+	}
+	if err := json.Unmarshal(data, &scan); err != nil {
+		t.Fatal(err)
+	}
+	if len(scan.Hosts) != 1 || scan.Hosts[0]["future_field"] == nil || scan.Hosts[0]["hostname"] != "web-01" {
+		t.Fatalf("hosts %v", scan.Hosts)
+	}
+	if len(scan.Vulnerabilities) != 2 || scan.Vulnerabilities[1]["id"] != "CVE-2" {
+		t.Fatalf("vulnerabilities %v", scan.Vulnerabilities)
+	}
+	if v := scan.Vulnerabilities[0]; v["port"] != 443.0 || v["protocol"] != "tcp" || v["service_info"] != "nginx" {
+		t.Fatalf("network finding lost fields: %v", v)
 	}
 }

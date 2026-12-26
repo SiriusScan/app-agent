@@ -13,6 +13,13 @@ import (
 // DefaultTemplateSyncInterval is the default interval between periodic agent-template repository syncs.
 const DefaultTemplateSyncInterval = time.Hour
 
+// Limits after which the server ends an agent's part of a scan. An agent waits
+// up to 60 seconds between connection attempts, so the grace period is longer.
+const (
+	DefaultAgentScanDisconnectGrace = 90 * time.Second
+	DefaultAgentScanMaxDuration     = 6 * time.Hour
+)
+
 // ServerConfig holds configuration for the server
 type ServerConfig struct {
 	EnrollmentCredential string // Optional shared first-enrollment credential
@@ -22,6 +29,8 @@ type ServerConfig struct {
 	TLSKeyFile           string // PEM server private key
 	TemplateSyncInterval string // Periodic template repository sync interval (Go duration; default 1h; 0 disables)
 	TemplateAutoSync     string // Periodic template repository auto-sync toggle ("false" disables for air-gapped installs)
+	ScanDisconnectGrace  string // How long an agent may be gone during a scan (Go duration, 10s to 1h; default 90s)
+	ScanMaxDuration      string // How long an agent may work on one scan (Go duration, 1m to 168h; default 6h)
 }
 
 // AgentConfig holds configuration for the agent
@@ -35,7 +44,8 @@ type AgentConfig struct {
 	ApiBaseURL           string // Base URL for the backend REST API
 	PowerShellPath       string // Optional override path for PowerShell executable
 	EnableScripting      bool   // Whether to enable PowerShell scripting
-	AuthToken            string // Persisted authentication token for gRPC auth
+	AuthToken            string // Authentication token for gRPC as found at startup
+	AuthTokenFromEnv     bool   // AuthToken came from AGENT_AUTH_TOKEN, not from TokenFilePath
 	EnrollmentCredential string // First connection credential; never logged
 	TokenFilePath        string // File path where the auth token is stored
 }
@@ -56,7 +66,35 @@ func LoadServerConfig() *ServerConfig {
 		TLSKeyFile:           os.Getenv("GRPC_TLS_KEY_FILE"),
 		TemplateSyncInterval: os.Getenv("AGENT_TEMPLATE_SYNC_INTERVAL"),
 		TemplateAutoSync:     os.Getenv("AGENT_TEMPLATE_AUTO_SYNC"),
+		ScanDisconnectGrace:  os.Getenv("AGENT_SCAN_DISCONNECT_GRACE"),
+		ScanMaxDuration:      os.Getenv("AGENT_SCAN_MAX_DURATION"),
 	}
+}
+
+// AgentScanLimits returns the disconnect grace period and the maximum duration
+// of an agent's part of a scan. An unusable value falls back to its default and
+// is named in the warning.
+func (c *ServerConfig) AgentScanLimits() (time.Duration, time.Duration, string) {
+	var graceRaw, durationRaw string
+	if c != nil {
+		graceRaw, durationRaw = c.ScanDisconnectGrace, c.ScanMaxDuration
+	}
+	var warnings []string
+	limit := func(name, raw string, fallback, lowest, highest time.Duration) time.Duration {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return fallback
+		}
+		value, err := time.ParseDuration(raw)
+		if err != nil || value < lowest || value > highest {
+			warnings = append(warnings, fmt.Sprintf("%s=%q is not a duration from %s to %s, using %s", name, raw, lowest, highest, fallback))
+			return fallback
+		}
+		return value
+	}
+	grace := limit("AGENT_SCAN_DISCONNECT_GRACE", graceRaw, DefaultAgentScanDisconnectGrace, 10*time.Second, time.Hour)
+	maxDuration := limit("AGENT_SCAN_MAX_DURATION", durationRaw, DefaultAgentScanMaxDuration, time.Minute, 7*24*time.Hour)
+	return grace, maxDuration, strings.Join(warnings, "; ")
 }
 
 // TemplateSyncSchedule resolves the periodic template repository sync schedule
@@ -184,10 +222,12 @@ func LoadAgentConfig() *AgentConfig {
 		}
 	}
 
-	// Load persisted auth token from file (if it exists).
+	// AGENT_AUTH_TOKEN takes precedence over the token file.
 	authToken := os.Getenv("AGENT_AUTH_TOKEN")
-	if authToken == "" {
-		authToken = loadTokenFromFile(tokenFilePath)
+	authTokenFromEnv := authToken != ""
+	if !authTokenFromEnv {
+		// An unreadable file is reported by the agent, which has a logger.
+		authToken, _ = ReadTokenFile(tokenFilePath)
 	}
 
 	return &AgentConfig{
@@ -201,26 +241,8 @@ func LoadAgentConfig() *AgentConfig {
 		PowerShellPath:       psPath,
 		EnableScripting:      enableScripting,
 		AuthToken:            authToken,
+		AuthTokenFromEnv:     authTokenFromEnv,
 		EnrollmentCredential: os.Getenv("AGENT_ENROLLMENT_CREDENTIAL"),
 		TokenFilePath:        tokenFilePath,
 	}
-}
-
-// loadTokenFromFile reads a token from disk, returning "" on any error.
-func loadTokenFromFile(path string) string {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(data))
-}
-
-// SaveAuthToken persists the auth token to the configured file.
-func (c *AgentConfig) SaveAuthToken(token string) error {
-	c.AuthToken = token
-	dir := filepath.Dir(c.TokenFilePath)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return fmt.Errorf("create token dir: %w", err)
-	}
-	return os.WriteFile(c.TokenFilePath, []byte(token+"\n"), 0600)
 }

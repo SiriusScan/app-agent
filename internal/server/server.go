@@ -9,17 +9,21 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SiriusScan/app-agent/enrollment"
 	valkey "github.com/valkey-io/valkey-go"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/status"
 
-	"github.com/SiriusScan/app-agent/internal/command"
 	"github.com/SiriusScan/app-agent/internal/config"
 	"github.com/SiriusScan/app-agent/internal/store"
 	pb "github.com/SiriusScan/app-agent/proto/hello"
@@ -46,7 +50,7 @@ type CommandStatus struct {
 	ID           string
 	AgentID      string
 	Command      string
-	Status       string // "pending", "sent", "completed", "failed"
+	Status       string // "pending", "sent", "unknown", "completed", "failed"
 	StartTime    time.Time
 	CompleteTime time.Time
 	Result       *pb.CommandResult
@@ -76,6 +80,11 @@ type CommandResponse struct {
 	Output  string `json:"output,omitempty"`
 	Error   string `json:"error,omitempty"`
 	Message string `json:"message,omitempty"` // Generic message
+	// CommandID names the stored output of an accepted command.
+	CommandID string `json:"commandId,omitempty"`
+	// OutcomeUnknown says that the agent may have received the command although
+	// Success is false.
+	OutcomeUnknown bool `json:"outcomeUnknown,omitempty"`
 }
 
 // Agent structure (assuming basic details)
@@ -86,15 +95,6 @@ type Agent struct {
 	LastSeen  time.Time
 	SessionID string // Track active session
 	// Add other necessary fields like connection details
-}
-
-type agentConn struct {
-	stream   pb.HelloService_ConnectStreamServer
-	sendSlot chan struct{}
-}
-
-func newAgentConn(stream pb.HelloService_ConnectStreamServer) *agentConn {
-	return &agentConn{stream: stream, sendSlot: make(chan struct{}, 1)}
 }
 
 // Server implements the HelloService gRPC server
@@ -112,8 +112,28 @@ type Server struct {
 	agentNotifyTimeout time.Duration // Optional per-agent notification send deadline (default 10s)
 
 	// Track command status
-	commandsMutex sync.RWMutex
-	commands      map[string]*CommandStatus
+	commandsMutex   sync.RWMutex
+	commands        map[string]*CommandStatus
+	commandOrder    []string // Oldest first, to bound commands
+	commandSequence atomic.Uint64
+
+	// Coordinated scans sent to agents and results being saved
+	scansMutex     sync.Mutex
+	scanDispatches []scanDispatch
+	savingScans    map[agentScanKey]int
+
+	savingResults resultBudget // results of all connections
+	firstMessages firstMessageQueue
+
+	// Work that Stop waits for
+	backgroundMutex  sync.Mutex
+	backgroundClosed bool
+	background       sync.WaitGroup
+
+	// connected_agents has a single writer, so an older list never replaces a newer one
+	agentListMutex   sync.Mutex
+	agentListWriting bool
+	agentListChanged bool
 
 	// Queue processing
 	queueMutex  sync.Mutex
@@ -126,9 +146,13 @@ type Server struct {
 	// Response storage
 	responseStore store.ResponseStore
 
-	// Map to correlate command string with unique command ID for queue commands
-	pendingCommandsMutex sync.Mutex
-	pendingCommands      map[string]string // Key: agentID:commandString, Value: agentID:timestampID
+	// Optional overrides for tests; zero values use Valkey and the documented limits.
+	scanState         scanStateStore
+	writeAgentList    func(ctx context.Context, agentsJSON string) error
+	lookupHost        func(ctx context.Context, host string) ([]string, error)
+	resultRetryWindow time.Duration
+	resultRetryDelay  time.Duration
+	firstMessageLimit time.Duration
 
 	// Template management
 	templateManager       *ServerTemplateManager
@@ -190,17 +214,16 @@ func NewServer(cfg *config.ServerConfig, logger *zap.Logger) (*Server, error) {
 
 	// Create server instance first
 	server := &Server{
-		logger:          logger,
-		config:          cfg,
-		logFile:         logFile,
-		agents:          make(map[string]*agentConn),
-		commands:        make(map[string]*CommandStatus),
-		responseStore:   responseStore,
-		valkeyClient:    valkeyClient,
-		pendingCommands: make(map[string]string),
-		kvStore:         kvStore,
-		syncCtx:         syncCtx,
-		syncCancel:      syncCancel,
+		logger:        logger,
+		config:        cfg,
+		logFile:       logFile,
+		agents:        make(map[string]*agentConn),
+		commands:      make(map[string]*CommandStatus),
+		responseStore: responseStore,
+		valkeyClient:  valkeyClient,
+		kvStore:       kvStore,
+		syncCtx:       syncCtx,
+		syncCancel:    syncCancel,
 	}
 
 	// Initialize template manager with server reference
@@ -297,14 +320,57 @@ func (s *Server) Ping(ctx context.Context, req *pb.PingRequest) (*pb.PingRespons
 	return &pb.PingResponse{Message: "Pong"}, nil
 }
 
+// receiveFirst reads the message that says who the agent is. The sender is not
+// authenticated yet, so time and the number of such connections are limited.
+func (s *Server) receiveFirst(stream pb.HelloService_ConnectStreamServer) (*pb.AgentMessage, error) {
+	place := s.firstMessages.enter(peerAddress(stream.Context()))
+	defer s.firstMessages.leave(place)
+	limit := s.firstMessageLimit
+	if limit <= 0 {
+		limit = defaultFirstMessageTimeout
+	}
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+
+	type received struct {
+		msg *pb.AgentMessage
+		err error
+	}
+	first := make(chan received, 1)
+	go func() {
+		// Recv returns when this handler does, because that ends the stream.
+		msg, err := stream.Recv()
+		first <- received{msg, err}
+	}()
+	select {
+	case in := <-first:
+		return in.msg, in.err
+	case <-timer.C:
+		return nil, &streamError{code: codes.Unavailable, reason: "the agent did not send its first message in time"}
+	case <-place.evicted:
+		select {
+		case in := <-first: // It arrived at the same moment.
+			return in.msg, in.err
+		default:
+		}
+		return nil, &streamError{code: codes.Unavailable, reason: "too many agents are connecting at once, try again later"}
+	case <-s.stopping():
+		return nil, &streamError{code: codes.Unavailable, reason: "the server is stopping"}
+	}
+}
+
 // ConnectStream implements the bidirectional streaming RPC
 func (s *Server) ConnectStream(stream pb.HelloService_ConnectStreamServer) error {
 	var agentID string
 
 	// Wait for the first message to get the agent ID
-	msg, err := stream.Recv()
+	msg, err := s.receiveFirst(stream)
 	if err != nil {
 		s.logger.Error("Failed to receive initial message", zap.Error(err))
+		var refused *streamError
+		if errors.As(err, &refused) {
+			return err
+		}
 		return fmt.Errorf("failed to receive initial message: %w", err)
 	}
 
@@ -312,73 +378,93 @@ func (s *Server) ConnectStream(stream pb.HelloService_ConnectStreamServer) error
 	agentID = msg.AgentId
 	if agentID == "" {
 		s.logger.Error("Agent ID missing from initial message")
-		return fmt.Errorf("agent ID missing from initial message")
+		return &streamError{code: codes.InvalidArgument, reason: "agent ID missing from initial message"}
 	}
 
 	s.logger.Info("Agent connected to stream", zap.String("agent_id", agentID))
 	fmt.Printf("Agent connected to stream: %s\n", agentID)
 
 	// Authentication must succeed before the stream is registered or welcomed.
-	issuedToken, err := s.authenticateAgent(stream.Context(), agentID, msg.GetAuthToken(), msg.GetEnrollmentCredential())
+	issuedToken, err := s.authenticateUntilStop(stream.Context(), agentID, msg.GetAuthToken(), msg.GetEnrollmentCredential())
 	if err != nil {
-		s.logger.Warn("Agent token authentication failed", zap.String("agent_id", agentID), zap.Error(err))
-		return fmt.Errorf("agent token authentication failed: %w", err)
+		s.logger.Warn("Agent token authentication failed", zap.String("agent_id", agentID),
+			zap.String("code", status.Code(err).String()), zap.Error(err))
+		return err
 	}
 
 	conn := newAgentConn(stream)
+	defer conn.end(nil)
+	conn.noteHeartbeat(msg.GetHeartbeat())
+
 	// Send welcome message - trigger initial status update/scan.
 	// If a token was issued, include it so the agent can persist it.
-	welcomeMsg := &pb.ServerMessage{
-		Id:   "welcome-status",
-		Type: pb.MessageType_COMMAND,
-		Payload: &pb.ServerMessage_Command{
-			Command: &pb.CommandRequest{
-				Command: "internal:status",
-			},
-		},
-		AuthToken: issuedToken, // Non-empty only when a new token was generated.
+	welcome := &pendingCommand{id: "welcome-status", command: "internal:status"}
+	welcomeMsg := commandMessage(welcome)
+	welcomeMsg.AuthToken = issuedToken // Non-empty only when a new token was generated.
+	if err := conn.track(welcome); err != nil {
+		return err
 	}
-
 	if err := s.sendOnStream(stream.Context(), conn, welcomeMsg); err != nil {
 		s.logger.Error("Failed to send initial status command", zap.String("agent_id", agentID), zap.Error(err))
 		return fmt.Errorf("failed to send initial status command: %w", err)
 	}
 	s.logger.Info("Sent initial status command to agent", zap.String("agent_id", agentID))
 
-	// Register the agent
-	s.agentsMutex.Lock()
-	s.agents[agentID] = conn
-	s.agentsMutex.Unlock()
-	s.syncConnectedAgentsToValKey()
-
-	// Cleanup when the function exits - only remove if THIS stream is still registered
+	s.registerAgent(agentID, conn)
 	defer func() {
-		s.agentsMutex.Lock()
-		if s.agents[agentID] == conn {
-			delete(s.agents, agentID)
+		if s.unregisterAgent(agentID, conn) {
 			s.logger.Info("Agent disconnected from stream", zap.String("agent_id", agentID))
 		} else {
 			s.logger.Info("Agent stream replaced by newer connection, skipping cleanup",
 				zap.String("agent_id", agentID))
 		}
-		s.agentsMutex.Unlock()
-		s.syncConnectedAgentsToValKey()
+	}()
+
+	// Recv cannot be interrupted, so it runs apart from the handler. It returns
+	// when the handler does, because that ends the stream.
+	type received struct {
+		msg *pb.AgentMessage
+		err error
+	}
+	incoming := make(chan received)
+	go func() {
+		for {
+			msg, err := stream.Recv()
+			select {
+			case incoming <- received{msg, err}:
+			case <-conn.ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
 	}()
 
 	// Process incoming messages
 	for {
-		msg, err := stream.Recv()
-		if err != nil {
+		var in received
+		select {
+		case in = <-incoming:
+		case <-s.stopping():
+			return &streamError{code: codes.Unavailable, reason: "the server is stopping"}
+		case <-conn.ctx.Done():
+			err := context.Cause(conn.ctx)
+			s.logger.Warn("Closing agent stream", zap.String("agent_id", agentID), zap.Error(err))
+			return err
+		}
+		if in.err != nil {
 			s.logger.Error("Error receiving message from agent",
 				zap.String("agent_id", agentID),
-				zap.Error(err))
-			return fmt.Errorf("error receiving message from agent: %w", err)
+				zap.Error(in.err))
+			return fmt.Errorf("error receiving message from agent: %w", in.err)
 		}
 
 		// Process message based on type
+		msg := in.msg
 		switch msg.Type {
 		case pb.MessageType_HEARTBEAT:
-			s.handleHeartbeat(agentID, msg.GetHeartbeat())
+			s.handleHeartbeat(agentID, msg.GetHeartbeat(), conn)
 
 		case pb.MessageType_RESULT:
 			s.handleCommandResult(agentID, msg.GetResult(), conn)
@@ -395,7 +481,7 @@ func (s *Server) ConnectStream(stream pb.HelloService_ConnectStreamServer) error
 }
 
 // handleHeartbeat processes heartbeat messages from agents
-func (s *Server) handleHeartbeat(agentID string, heartbeat *pb.HeartbeatMessage) {
+func (s *Server) handleHeartbeat(agentID string, heartbeat *pb.HeartbeatMessage, conn *agentConn) {
 	if heartbeat == nil {
 		s.logger.Warn("Received empty heartbeat", zap.String("agent_id", agentID))
 		return
@@ -407,153 +493,30 @@ func (s *Server) handleHeartbeat(agentID string, heartbeat *pb.HeartbeatMessage)
 		zap.Float64("cpu_usage", heartbeat.CpuUsage),
 		zap.Float64("memory_usage", heartbeat.MemoryUsage))
 
+	conn.noteHeartbeat(heartbeat)
+
 	// Refresh connected_agents key TTL on heartbeat
 	s.syncConnectedAgentsToValKey()
 }
 
-// handleCommandResult processes command result messages from agents
-func (s *Server) handleCommandResult(agentID string, result *pb.CommandResult, conn *agentConn) {
-	if result == nil {
-		s.logger.Warn("Received empty command result", zap.String("agent_id", agentID))
-		return
-	}
-
-	// Look up the original command ID (agentID:timestamp) using agentID and command string
-	pendingKey := agentID + ":" + result.Command
-	s.pendingCommandsMutex.Lock()
-	commandID, found := s.pendingCommands[pendingKey]
-	if found {
-		delete(s.pendingCommands, pendingKey) // Remove entry once processed
-	}
-	s.pendingCommandsMutex.Unlock()
-
-	if !found {
-		// If not found, check if it's the initial status command
-		if result.Command == "internal:status" {
-			s.logger.Info("Received result for initial 'internal:status' command",
-				zap.String("agent_id", agentID),
-				zap.Int32("exit_code", result.ExitCode))
-			// Optionally process/log the result.Output here if needed
-			// Don't store in ResponseStore as there's no queue command ID
-			s.sendCommandAcknowledgment(agentID, result, conn)
-			return // Handled, exit function
-		}
-
-		// If not found and not the initial status command, log the warning
-		s.logger.Warn("Could not find pending command mapping for result",
-			zap.String("lookup_key", pendingKey),
-			zap.String("agent_id", agentID),
-			zap.String("command", result.Command))
-		// Optionally, could attempt the old s.commands lookup here as a fallback if needed
-		// Send acknowledgment even if not found, agent did its job
-		s.sendCommandAcknowledgment(agentID, result, conn)
-		return // Cannot proceed with storage
-	}
-
-	// Create and store command response using the retrieved commandID
-	response := command.NewCommandResponse(commandID, agentID, result.Command)
-	if result.ExitCode == 0 {
-		response.SetCompleted(result.Output, int(result.ExitCode))
-	} else {
-		if result.Error != "" {
-			response.SetFailed(fmt.Errorf("%s", result.Error))
-		} else {
-			response.SetFailed(fmt.Errorf("command failed with exit code %d", result.ExitCode))
-		}
-	}
-
-	// Store the response
-	ctx := context.Background()
-	if err := s.responseStore.Store(ctx, response); err != nil {
-		s.logger.Error("Failed to store command response",
-			zap.String("command_id", commandID),
-			zap.String("agent_id", agentID),
-			zap.Error(err))
-	} else {
-		// Add explicit nil check before logging and calling GenerateKey
-		if response == nil {
-			s.logger.Error("BUG: CommandResponse object is nil before logging storage success",
-				zap.String("command_id", commandID),
-				zap.String("agent_id", agentID))
-			return // Avoid panic
-		}
-		s.logger.Info("Stored command response",
-			zap.String("command_id", commandID),
-			zap.String("key", response.GenerateKey()), // Log the key used for storage
-			zap.String("agent_id", agentID))
-	}
-
-	s.logger.Info("Received command result from agent",
-		zap.String("agent_id", agentID),
-		zap.String("command", result.Command),
-		zap.Int32("exit_code", result.ExitCode),
-		zap.Int64("execution_time", result.ExecutionTime))
-
-	// Check if this is a coordinated scan result (contains --scan-id)
-	if scanID := extractScanID(result.Command); scanID != "" {
-		s.logger.Info("Coordinated scan result detected, merging into currentScan",
-			zap.String("scan_id", scanID),
-			zap.String("agent_id", agentID))
-		go s.mergeAgentScanResults(agentID, scanID, result)
-	}
-
-	// Print to stdout
-	fmt.Printf("\n===== COMMAND EXECUTION RESULT =====\n")
-	fmt.Printf("Agent: %s\n", agentID)
-	fmt.Printf("Command: %s\n", result.Command)
-	fmt.Printf("Exit Code: %d\n", result.ExitCode)
-	fmt.Printf("Execution Time: %dms\n", result.ExecutionTime)
-	fmt.Printf("==================================\n\n")
-	fmt.Printf("Output:\n%s\n", result.Output)
-	if result.Error != "" {
-		fmt.Printf("Error:\n%s\n", result.Error)
-	}
-	fmt.Printf("\n==================================\n")
-
-	// Log to file
-	if s.logFile != nil {
-		timestamp := fmt.Sprintf("[%s] ", time.Now().Format(time.RFC3339))
-		header := "\n===== COMMAND EXECUTION RESULT =====\n"
-		agentLine := fmt.Sprintf("Agent: %s\n", agentID)
-		commandLine := fmt.Sprintf("Command: %s\n", result.Command)
-		exitCodeLine := fmt.Sprintf("Exit Code: %d\n", result.ExitCode)
-		executionTimeLine := fmt.Sprintf("Execution Time: %dms\n", result.ExecutionTime)
-		separator := "==================================\n\n"
-		outputPrefix := "Output:\n"
-		output := result.Output
-
-		var errorSection string
-		if result.Error != "" {
-			errorSection = "\nError:\n" + result.Error + "\n"
-		}
-
-		footer := "\n==================================\n"
-
-		fmt.Fprintf(s.logFile, "%s%s%s%s%s%s%s%s%s%s%s%s",
-			timestamp, header, agentLine, commandLine, exitCodeLine, executionTimeLine,
-			separator, outputPrefix, output, errorSection, footer, "\n")
-
-		fmt.Printf("Command output logged to %s\n", "server_commands.log")
-	}
-
-	// Send acknowledgment back to the agent
-	s.sendCommandAcknowledgment(agentID, result, conn)
-}
-
 // sendCommandAcknowledgment sends an acknowledgment message back to the agent
 func (s *Server) sendCommandAcknowledgment(agentID string, result *pb.CommandResult, conn *agentConn) {
+	commandID := result.CommandId
+	if commandID == "" {
+		commandID = result.Command
+	}
 	ackMsg := &pb.ServerMessage{
 		Id:   fmt.Sprintf("ack-%d", time.Now().Unix()),
 		Type: pb.MessageType_ACKNOWLEDGMENT,
 		Payload: &pb.ServerMessage_Acknowledgment{
 			Acknowledgment: &pb.Acknowledgment{
-				CommandId: result.Command,
+				CommandId: commandID,
 				Status:    "completed",
 			},
 		},
 	}
 
-	if err := s.sendOnStream(conn.stream.Context(), conn, ackMsg); err != nil {
+	if err := s.sendOnStream(conn.ctx, conn, ackMsg); err != nil {
 		s.logger.Error("Failed to send command acknowledgment",
 			zap.String("agent_id", agentID),
 			zap.Error(err))
@@ -571,7 +534,7 @@ func (s *Server) handleTemplateSyncRequest(agentID string, syncReq *pb.TemplateS
 		zap.String("agent_id", agentID),
 		zap.Int64("last_sync", syncReq.LastSync))
 
-	ctx := conn.stream.Context()
+	ctx := conn.ctx
 
 	// Get templates for sync from template manager
 	manifest, templates, err := s.templateManager.GetTemplatesForSync(ctx, syncReq.LastSync)
@@ -725,59 +688,105 @@ func (s *Server) handleExecuteCommand(cmd CommandMessage) {
 
 	targetAgentID := cmd.Target.ID
 
-	s.agentsMutex.RLock()
-	conn, exists := s.agents[targetAgentID]
-	s.agentsMutex.RUnlock()
+	if refusal := s.refuseScanDispatch(targetAgentID, extractScanID(cmd.Command)); refusal != "" {
+		s.logger.Warn("Refusing agent scan command", zap.String("agentId", targetAgentID), zap.String("reason", refusal))
+		s.replyToCommand(cmd, CommandResponse{Success: false, Error: refusal})
+		return
+	}
 
-	if !exists {
+	conn := s.agentConnection(targetAgentID)
+	if conn == nil {
 		s.logger.Warn("Execute command failed: Agent not connected via stream", zap.String("agentId", targetAgentID))
 		s.replyToCommand(cmd, CommandResponse{Success: false, Error: "Agent " + targetAgentID + " not connected"})
 		return
 	}
 
-	// Generate the unique command ID.
-	commandID := fmt.Sprintf("%s:%s", targetAgentID, cmd.Timestamp)
-
-	// Store the mapping before sending.
-	pendingKey := targetAgentID + ":" + cmd.Command
-	s.pendingCommandsMutex.Lock()
-	s.pendingCommands[pendingKey] = commandID
-	s.pendingCommandsMutex.Unlock()
-
-	// Forward the command to the actual agent via gRPC stream.
-	commandToSend := &pb.ServerMessage{
-		Id:   commandID, // Use the generated unique ID
-		Type: pb.MessageType_COMMAND,
-		Payload: &pb.ServerMessage_Command{
-			Command: &pb.CommandRequest{
-				Command: cmd.Command,
-			},
-		},
+	// The requester polls the output under this ID.
+	commandID := targetAgentID + ":" + cmd.Timestamp
+	if cmd.ResponseQueue != "" {
+		commandID = targetAgentID + ":" + cmd.CorrelationID
 	}
 
 	s.logger.Info("Forwarding command to agent stream", zap.String("agentId", targetAgentID), zap.String("commandId", commandID), zap.String("command", cmd.Command))
 	sendCtx, cancel := context.WithTimeout(context.Background(), s.effectiveNotifyTimeout())
 	defer cancel()
-	if err := s.sendOnStream(sendCtx, conn, commandToSend); err != nil {
+	err := s.sendCommand(sendCtx, targetAgentID, conn, &pendingCommand{id: commandID, command: cmd.Command, stored: true})
+	if errors.Is(err, errTooManyPending) {
+		s.logger.Warn("Agent has too many unanswered commands", zap.String("agentId", targetAgentID))
+		s.replyToCommand(cmd, CommandResponse{Success: false, Error: "Agent " + targetAgentID + " has too many unanswered commands. Try again later.", CommandID: commandID})
+		return
+	}
+	if errors.Is(err, errSendOutcomeUnknown) {
+		s.logger.Error("Agent may have received a command", zap.String("agentId", targetAgentID), zap.String("commandId", commandID), zap.Error(err))
+		s.unregisterAgent(targetAgentID, conn)
+		s.replyToCommand(cmd, CommandResponse{Success: false, OutcomeUnknown: true, CommandID: commandID,
+			Error: "Agent " + targetAgentID + " stopped responding. The command may still have run. Check the agent before you send it again."})
+		return
+	}
+	if err != nil {
 		s.logger.Error("Failed to send command to agent stream", zap.String("agentId", targetAgentID), zap.Error(err))
-		// Remove from pending map if send fails
-		s.pendingCommandsMutex.Lock()
-		if s.pendingCommands[pendingKey] == commandID {
-			delete(s.pendingCommands, pendingKey)
-		}
-		s.pendingCommandsMutex.Unlock()
 		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
-			s.agentsMutex.Lock()
-			if s.agents[targetAgentID] == conn {
-				delete(s.agents, targetAgentID)
-			}
-			s.agentsMutex.Unlock()
+			conn.end(&streamError{code: codes.Unavailable, reason: "the server could not send on this connection", cause: err})
+			s.unregisterAgent(targetAgentID, conn)
 		}
-		s.replyToCommand(cmd, CommandResponse{Success: false, Error: "Failed to forward command to agent"})
+		s.replyToCommand(cmd, CommandResponse{Success: false, Error: "Failed to forward command to agent", CommandID: commandID})
 		return
 	}
 	// Acknowledge dispatch only after the stream accepts the command.
-	s.replyToCommand(cmd, CommandResponse{Success: true, Message: "Command forwarded to agent"})
+	s.replyToCommand(cmd, CommandResponse{Success: true, Message: "Command forwarded to agent", CommandID: commandID})
+}
+
+// refuseScanDispatch returns why a coordinated scan command must not run, or ""
+// when it may. Commands can wait in the queue while the scan is reset or
+// replaced. A failed read does not block the command.
+func (s *Server) refuseScanDispatch(agentID, scanID string) string {
+	kv := s.scanStateStore()
+	if scanID == "" || kv == nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), scanStateReadTimeout)
+	defer cancel()
+	raw, exists, err := kv.Get(ctx, "currentScan")
+	if err != nil {
+		s.logger.Warn("Could not check the scan before sending its command", zap.String("scan_id", scanID), zap.Error(err))
+		return ""
+	}
+	if !exists {
+		return "This scan was reset. Start a new scan."
+	}
+	_, scan, err := decodeCurrentScan(raw)
+	if err != nil {
+		s.logger.Error("Current scan is not valid", zap.String("scan_id", scanID), zap.Error(err))
+		return "The stored scan is damaged. Start a new scan."
+	}
+	if scan.ID != scanID {
+		return "A newer scan replaced this one. Start a new scan."
+	}
+	agent, ok := scan.SubScans["agent"]
+	for _, state := range []string{scan.Status, agent.Status} {
+		if state == "cancelling" || state == "cancelled" {
+			return "This scan is being cancelled or was cancelled. Start a new scan."
+		}
+		if terminalScanStatus(state) {
+			return "This scan has already ended. Start a new scan."
+		}
+	}
+	if !ok || !agent.Enabled {
+		return "This scan does not include agents. Start a new scan."
+	}
+	meta, err := decodeAgentMetadata(agent.Metadata)
+	if err != nil {
+		s.logger.Error("Agent list of the current scan is not valid", zap.String("scan_id", scanID), zap.Error(err))
+		return "The stored scan is damaged. Start a new scan."
+	}
+	// An older UI adds the agents only after it has sent every command.
+	if agent.Status != "dispatching" && !slices.Contains(meta.DispatchedAgents, agentID) {
+		return "Agent " + agentID + " is not part of this scan. Start a new scan."
+	}
+	if row := agentRow(&meta, agentID); row != nil && (terminalScanStatus(row.Status) || row.Status == "cancelling") {
+		return "Agent " + agentID + " has already ended its part of this scan. Start a new scan."
+	}
+	return ""
 }
 
 // sendSuccessResponse sends a generic success message to the specified queue
@@ -842,6 +851,19 @@ func (s *Server) agentAuthUnaryInterceptor(
 	return handler(ctx, req)
 }
 
+const maxAgentMessageSize = 32 << 20
+
+// streamOptions finds dead peers within 50 seconds and accepts agents that ping
+// while idle, at most every 20 seconds.
+func (s *Server) streamOptions() []grpc.ServerOption {
+	return []grpc.ServerOption{
+		grpc.UnaryInterceptor(s.agentAuthUnaryInterceptor),
+		grpc.MaxRecvMsgSize(maxAgentMessageSize),
+		grpc.KeepaliveParams(keepalive.ServerParameters{Time: 30 * time.Second, Timeout: 20 * time.Second}),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 20 * time.Second, PermitWithoutStream: true}),
+	}
+}
+
 // Start starts the gRPC server and command processors
 func (s *Server) Start() error {
 	// Validate again before binding; never fall back to plaintext on a TLS error.
@@ -852,10 +874,7 @@ func (s *Server) Start() error {
 	if creds.Info().SecurityProtocol == "insecure" {
 		s.logger.Warn("Using plaintext gRPC on loopback for local development; server identity is not verified")
 	}
-	s.server = grpc.NewServer(
-		grpc.Creds(creds),
-		grpc.UnaryInterceptor(s.agentAuthUnaryInterceptor),
-	)
+	s.server = grpc.NewServer(append(s.streamOptions(), grpc.Creds(creds))...)
 	pb.RegisterHelloServiceServer(s.server, s)
 	reflection.Register(s.server)
 
@@ -865,6 +884,9 @@ func (s *Server) Start() error {
 
 	// Start the queue processor
 	s.StartQueueProcessor(ctx)
+
+	// End agent scans whose agents are gone
+	s.startScanSupervisor(ctx)
 
 	// Start command input processing
 	go s.commandInputLoop()
@@ -1037,6 +1059,21 @@ func (s *Server) Stop() {
 		}
 	}
 
+	// Let results that are being saved finish, then refuse new work.
+	s.backgroundMutex.Lock()
+	s.backgroundClosed = true
+	s.backgroundMutex.Unlock()
+	saved := make(chan struct{})
+	go func() {
+		s.background.Wait()
+		close(saved)
+	}()
+	select {
+	case <-saved:
+	case <-time.After(5 * time.Second):
+		s.logger.Warn("Stopping before all command results were saved")
+	}
+
 	// Close the log file
 	if s.logFile != nil {
 		if err := s.logFile.Close(); err != nil {
@@ -1054,25 +1091,55 @@ func (s *Server) Stop() {
 	s.logger.Info("Server stopped")
 }
 
+const agentListWriteTimeout = 5 * time.Second
+
 // syncConnectedAgentsToValKey writes the current list of connected agent IDs to ValKey
-// so that the frontend can discover agents without going through RabbitMQ.
+// so that the frontend can discover agents without going through RabbitMQ. It does
+// not wait for the write; changes during a write cause one more write.
 func (s *Server) syncConnectedAgentsToValKey() {
-	if s.valkeyClient == nil {
+	write := s.writeAgentList
+	if write == nil {
+		if s.valkeyClient == nil {
+			return
+		}
+		write = func(ctx context.Context, agentsJSON string) error {
+			return s.valkeyClient.Do(ctx, s.valkeyClient.B().Set().Key("connected_agents").
+				Value(agentsJSON).Ex(120*time.Second).Build()).Error()
+		}
+	}
+
+	s.agentListMutex.Lock()
+	defer s.agentListMutex.Unlock()
+	s.agentListChanged = true
+	if s.agentListWriting {
 		return
 	}
-	s.agentsMutex.RLock()
-	agentIDs := make([]string, 0, len(s.agents))
-	for id := range s.agents {
-		agentIDs = append(agentIDs, id)
-	}
-	s.agentsMutex.RUnlock()
+	s.agentListWriting = s.goBackground(func() {
+		for {
+			s.agentListMutex.Lock()
+			if !s.agentListChanged {
+				s.agentListWriting = false
+				s.agentListMutex.Unlock()
+				return
+			}
+			s.agentListChanged = false
+			s.agentListMutex.Unlock()
 
-	agentsJSON, _ := json.Marshal(agentIDs)
-	ctx := context.Background()
-	cmd := s.valkeyClient.B().Set().Key("connected_agents").Value(string(agentsJSON)).Ex(120 * time.Second).Build()
-	if err := s.valkeyClient.Do(ctx, cmd).Error(); err != nil {
-		s.logger.Warn("Failed to sync connected agents to ValKey", zap.Error(err))
-	}
+			s.agentsMutex.RLock()
+			agentIDs := make([]string, 0, len(s.agents))
+			for id := range s.agents {
+				agentIDs = append(agentIDs, id)
+			}
+			s.agentsMutex.RUnlock()
+			agentsJSON, _ := json.Marshal(agentIDs)
+			ctx, cancel := context.WithTimeout(context.Background(), agentListWriteTimeout)
+			err := write(ctx, string(agentsJSON))
+			cancel()
+			if err != nil {
+				s.logger.Warn("Failed to sync connected agents to ValKey", zap.Error(err))
+			}
+		}
+	})
 }
 
 const defaultAgentNotifyTimeout = 10 * time.Second
@@ -1085,8 +1152,13 @@ func (s *Server) effectiveNotifyTimeout() time.Duration {
 }
 
 // sendOnStream acquires the stream's send slot before starting a send. A
-// cancelled caller leaves an in-flight Send holding the slot until it returns.
+// cancelled caller leaves an in-flight Send holding the slot until it returns,
+// and gets errSendOutcomeUnknown. A send that takes too long ends the connection.
 func (s *Server) sendOnStream(ctx context.Context, conn *agentConn, msg *pb.ServerMessage) error {
+	return s.sendWithSlot(ctx, conn, func() error { return conn.stream.Send(msg) })
+}
+
+func (s *Server) sendWithSlot(ctx context.Context, conn *agentConn, send func() error) error {
 	streamCtx := conn.stream.Context()
 	var serverDone <-chan struct{}
 	if s.syncCtx != nil {
@@ -1103,32 +1175,48 @@ func (s *Server) sendOnStream(ctx context.Context, conn *agentConn, msg *pb.Serv
 		return s.syncCtx.Err()
 	}
 
+	// Cancellation may race with slot acquisition.
+	for _, err := range []error{ctx.Err(), streamCtx.Err(), s.stopErr()} {
+		if err != nil {
+			<-conn.sendSlot
+			return err
+		}
+	}
+
 	sendResult := make(chan error, 1)
 	go func() {
 		defer func() { <-conn.sendSlot }()
-		// Cancellation may race with slot acquisition or goroutine startup.
-		select {
-		case <-ctx.Done():
-			sendResult <- ctx.Err()
-		case <-streamCtx.Done():
-			sendResult <- streamCtx.Err()
-		case <-serverDone:
-			sendResult <- s.syncCtx.Err()
-		default:
-			sendResult <- conn.stream.Send(msg)
-		}
+		sendResult <- send()
 	}()
 
+	var cause error
 	select {
 	case err := <-sendResult:
 		return err
 	case <-ctx.Done():
-		return ctx.Err()
+		cause = ctx.Err()
 	case <-streamCtx.Done():
-		return streamCtx.Err()
+		cause = streamCtx.Err()
 	case <-serverDone:
-		return s.syncCtx.Err()
+		cause = s.syncCtx.Err()
 	}
+	select {
+	case err := <-sendResult:
+		return err
+	default:
+	}
+	if errors.Is(cause, context.DeadlineExceeded) {
+		// The agent does not read. Nothing else can be sent until this send returns.
+		conn.end(&streamError{code: codes.Unavailable, reason: "the server could not send on this connection in time", cause: cause})
+	}
+	return fmt.Errorf("%w: %w", errSendOutcomeUnknown, cause)
+}
+
+func (s *Server) stopErr() error {
+	if s.syncCtx == nil {
+		return nil
+	}
+	return s.syncCtx.Err()
 }
 
 // SendCommandToAgent sends a command to a specific agent
@@ -1152,17 +1240,14 @@ func (s *Server) SendCommandToAgentContext(ctx context.Context, agentID, command
 		}
 	}
 
-	s.agentsMutex.RLock()
-	conn, ok := s.agents[agentID]
-	s.agentsMutex.RUnlock()
-
-	if !ok {
+	conn := s.agentConnection(agentID)
+	if conn == nil {
 		s.logger.Error("Agent not connected", zap.String("agent_id", agentID))
 		return fmt.Errorf("agent %s not connected", agentID)
 	}
 
 	// Generate command ID
-	cmdID := fmt.Sprintf("cmd-%d", time.Now().UnixNano())
+	cmdID := fmt.Sprintf("cmd-%d-%d", time.Now().UnixNano(), s.commandSequence.Add(1))
 
 	// Create command status
 	cmdStatus := &CommandStatus{
@@ -1173,24 +1258,7 @@ func (s *Server) SendCommandToAgentContext(ctx context.Context, agentID, command
 		StartTime: time.Now(),
 	}
 
-	// Store command status
-	s.commandsMutex.Lock()
-	if s.commands == nil {
-		s.commands = make(map[string]*CommandStatus)
-	}
-	s.commands[cmdID] = cmdStatus
-	s.commandsMutex.Unlock()
-
-	// Create command message
-	cmdMsg := &pb.ServerMessage{
-		Id:   cmdID,
-		Type: pb.MessageType_COMMAND,
-		Payload: &pb.ServerMessage_Command{
-			Command: &pb.CommandRequest{
-				Command: command,
-			},
-		},
-	}
+	s.recordCommand(cmdStatus)
 
 	// Send the command with a bounded deadline observing ctx and server shutdown.
 	s.logger.Info("Sending command to agent",
@@ -1201,7 +1269,7 @@ func (s *Server) SendCommandToAgentContext(ctx context.Context, agentID, command
 	sendCtx, cancel := context.WithTimeout(ctx, s.effectiveNotifyTimeout())
 	defer cancel()
 
-	if sendErr := s.sendOnStream(sendCtx, conn, cmdMsg); sendErr != nil {
+	if sendErr := s.sendCommand(sendCtx, agentID, conn, &pendingCommand{id: cmdID, command: command}); sendErr != nil {
 		s.logger.Warn("Failed to send command to agent",
 			zap.String("command_id", cmdID),
 			zap.String("agent_id", agentID),
@@ -1210,8 +1278,13 @@ func (s *Server) SendCommandToAgentContext(ctx context.Context, agentID, command
 
 		// Update command status
 		s.commandsMutex.Lock()
-		cmdStatus.Status = "failed"
-		cmdStatus.Error = sendErr
+		if errors.Is(sendErr, errSendOutcomeUnknown) {
+			if cmdStatus.Status == "pending" { // The result may already be here.
+				cmdStatus.Status, cmdStatus.Error = "unknown", sendErr
+			}
+		} else {
+			cmdStatus.Status, cmdStatus.Error = "failed", sendErr
+		}
 		s.commandsMutex.Unlock()
 
 		return fmt.Errorf("failed to send command: %w", sendErr)
@@ -1219,7 +1292,9 @@ func (s *Server) SendCommandToAgentContext(ctx context.Context, agentID, command
 
 	// Update command status
 	s.commandsMutex.Lock()
-	cmdStatus.Status = "sent"
+	if cmdStatus.Status == "pending" { // The result may already be here.
+		cmdStatus.Status = "sent"
+	}
 	s.commandsMutex.Unlock()
 
 	// Log to file
@@ -1235,7 +1310,12 @@ func (s *Server) SendCommandToAgentContext(ctx context.Context, agentID, command
 func (s *Server) GetCommandStatus(cmdID string) *CommandStatus {
 	s.commandsMutex.RLock()
 	defer s.commandsMutex.RUnlock()
-	return s.commands[cmdID]
+	entry, ok := s.commands[cmdID]
+	if !ok {
+		return nil
+	}
+	snapshot := *entry
+	return &snapshot
 }
 
 // ListPendingCommands returns a list of pending commands
@@ -1246,7 +1326,8 @@ func (s *Server) ListPendingCommands() []*CommandStatus {
 	var pending []*CommandStatus
 	for _, cmd := range s.commands {
 		if cmd.Status == "pending" || cmd.Status == "sent" {
-			pending = append(pending, cmd)
+			snapshot := *cmd
+			pending = append(pending, &snapshot)
 		}
 	}
 	return pending
@@ -1373,6 +1454,118 @@ func buildAgentClaimedIPs(scanResult *goapistore.ScanResult) map[string]bool {
 	return claimedIPs
 }
 
+// knownAgentHostIP applies the strategies of resolveAgentHostIP that come before
+// DNS, and says what matched.
+func knownAgentHostIP(agentID, agentHostname, agentPrimaryIP string, scanResult *goapistore.ScanResult) (string, string) {
+	// Strategy 1: Primary IP vs targets (supports CIDR targets)
+	if isConcreteHostIP(agentPrimaryIP) {
+		for _, target := range scanResult.Targets {
+			if primaryIPMatchesTarget(agentPrimaryIP, target) {
+				return agentPrimaryIP, "primary IP"
+			}
+		}
+	}
+	// Strategy 2: Hostname against existing host entries (require concrete IP)
+	if agentHostname != "" {
+		for _, h := range scanResult.Hosts {
+			if isConcreteHostIP(h.IP) && h.Hostname == agentHostname {
+				return h.IP, "hostname"
+			}
+		}
+	}
+	// Strategy 3: Agent ID as concrete IP matching a target
+	if isConcreteHostIP(agentID) {
+		for _, target := range scanResult.Targets {
+			if primaryIPMatchesTarget(agentID, target) {
+				return agentID, "agent ID"
+			}
+		}
+	}
+	return "", ""
+}
+
+// hostLookupTimeout bounds the DNS lookups for one result, which run at the same time.
+const hostLookupTimeout = time.Second
+
+// agentLookup is what DNS says about an agent's names.
+type agentLookup struct {
+	addresses []string
+	// uncertain says that DNS gave no answer for a name. That is not the same as
+	// an answer that the name does not exist.
+	uncertain bool
+	// retry says that DNS may answer later.
+	retry bool
+}
+
+// lookupFailure says whether DNS left it open if a name exists, and whether asking
+// again can help. Many resolvers, such as systemd-resolved, always report a server
+// failure for a name without a dot that they do not know, so that is no outage.
+func lookupFailure(name string, err error) (uncertain, retry bool) {
+	if err == nil {
+		return false, false
+	}
+	var dnsErr *net.DNSError
+	if !errors.As(err, &dnsErr) {
+		return true, true
+	}
+	if dnsErr.IsNotFound {
+		return false, false
+	}
+	return true, strings.Contains(name, ".") || dnsErr.Err != "server misbehaving"
+}
+
+// agentAddresses resolves the agent's names when only DNS can match it to a scan
+// target. It must run before the scan is updated: a slow lookup between read and
+// write would make the update lose to other writers.
+func (s *Server) agentAddresses(ctx context.Context, kv scanStateStore, agentID, scanID, agentHostname, agentPrimaryIP string) (agentLookup, error) {
+	raw, exists, err := kv.Get(ctx, "currentScan")
+	if err != nil {
+		return agentLookup{}, fmt.Errorf("read currentScan: %w: %w", errScanStoreUnavailable, err)
+	}
+	if !exists {
+		return agentLookup{}, nil
+	}
+	_, scan, err := decodeCurrentScan(raw)
+	if err != nil {
+		return agentLookup{}, err
+	}
+	if scan.ID != scanID || terminalScanStatus(scan.Status) || len(scan.Targets) == 0 {
+		return agentLookup{}, nil
+	}
+	if ip, _ := knownAgentHostIP(agentID, agentHostname, agentPrimaryIP, scan); ip != "" {
+		return agentLookup{}, nil
+	}
+
+	lookup := s.lookupHost
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupHost
+	}
+	ctx, cancel := context.WithTimeout(ctx, hostLookupTimeout)
+	defer cancel()
+	var names []string
+	if agentHostname != "" {
+		names = append(names, agentHostname)
+	}
+	if agentID != agentHostname && !isConcreteHostIP(agentID) {
+		names = append(names, agentID)
+	}
+	found := make([][]string, len(names))
+	uncertain, retry := make([]bool, len(names)), make([]bool, len(names))
+	var lookups sync.WaitGroup
+	for i, name := range names {
+		lookups.Add(1)
+		go func() {
+			defer lookups.Done()
+			addresses, err := lookup(ctx, name)
+			uncertain[i], retry[i] = lookupFailure(name, err)
+			found[i] = addresses
+		}()
+	}
+	lookups.Wait()
+	return agentLookup{addresses: slices.Concat(found...), uncertain: slices.Contains(uncertain, true),
+		retry: slices.Contains(retry, true)}, nil
+}
+
 // resolveAgentHostIP determines the correct target IP for an agent that reported scan results.
 // It never returns CIDR/range strings — only a concrete IP or empty string if unresolved.
 // Priority order:
@@ -1384,85 +1577,37 @@ func buildAgentClaimedIPs(scanResult *goapistore.ScanResult) map[string]bool {
 //  7. First concrete single-IP scan target not yet claimed
 //  8. Primary IP if concrete (last resort)
 //  9. Empty string — caller must not create a fake host row
-func (s *Server) resolveAgentHostIP(agentID, agentHostname, agentPrimaryIP string, scanResult *goapistore.ScanResult) string {
+//
+// Strategies 4 and 5 use the addresses that agentAddresses looked up before.
+// Strategies 6 and 7 are guesses, so they are skipped when DNS gave no answer:
+// the findings could end up on another machine.
+func (s *Server) resolveAgentHostIP(agentID, agentHostname, agentPrimaryIP string, dns agentLookup, scanResult *goapistore.ScanResult) string {
 	claimedIPs := buildAgentClaimedIPs(scanResult)
 
-	// Strategy 1: Primary IP vs targets (supports CIDR targets)
-	if agentPrimaryIP != "" && isConcreteHostIP(agentPrimaryIP) {
-		for _, target := range scanResult.Targets {
-			if primaryIPMatchesTarget(agentPrimaryIP, target) {
-				s.logger.Info("Matched agent primary IP to scan target",
-					zap.String("agent_id", agentID),
-					zap.String("primary_ip", agentPrimaryIP),
-					zap.String("target", target))
-				return agentPrimaryIP
-			}
-		}
+	if ip, match := knownAgentHostIP(agentID, agentHostname, agentPrimaryIP, scanResult); ip != "" {
+		s.logger.Info("Matched agent to scan by "+match,
+			zap.String("agent_id", agentID),
+			zap.String("hostname", agentHostname),
+			zap.String("host_ip", ip))
+		return ip
 	}
 
-	// Strategy 2: Hostname against existing host entries (require concrete IP)
-	if agentHostname != "" {
-		for _, h := range scanResult.Hosts {
-			if !isConcreteHostIP(h.IP) {
-				continue
-			}
-			if h.Hostname != "" && h.Hostname == agentHostname {
-				s.logger.Info("Matched agent to existing host by hostname",
+	// Strategies 4 and 5: resolved addresses of hostname and agent ID
+	for _, ip := range dns.addresses {
+		for _, target := range scanResult.Targets {
+			if agentIPMatchesTarget(ip, target) {
+				s.logger.Info("Resolved agent name to target IP via DNS",
 					zap.String("agent_id", agentID),
 					zap.String("hostname", agentHostname),
-					zap.String("matched_ip", h.IP))
-				return h.IP
-			}
-		}
-	}
-
-	// Strategy 3: Agent ID as concrete IP matching a target
-	if isConcreteHostIP(agentID) {
-		for _, target := range scanResult.Targets {
-			if primaryIPMatchesTarget(agentID, target) {
-				s.logger.Info("Agent ID matches a scan target as concrete IP",
-					zap.String("agent_id", agentID))
-				return agentID
-			}
-		}
-	}
-
-	// Strategy 4: DNS-resolve agentHostname and match against targets
-	if agentHostname != "" {
-		if ips, err := net.LookupHost(agentHostname); err == nil {
-			for _, ip := range ips {
-				for _, target := range scanResult.Targets {
-					if agentIPMatchesTarget(ip, target) {
-						s.logger.Info("Resolved agent hostname to target IP via DNS",
-							zap.String("agent_id", agentID),
-							zap.String("hostname", agentHostname),
-							zap.String("resolved_ip", ip))
-						return ip
-					}
-				}
-			}
-		}
-	}
-
-	// Strategy 5: DNS-resolve agentID if it differs from hostname
-	if agentID != agentHostname && agentID != "" && !isConcreteHostIP(agentID) {
-		if ips, err := net.LookupHost(agentID); err == nil {
-			for _, ip := range ips {
-				for _, target := range scanResult.Targets {
-					if agentIPMatchesTarget(ip, target) {
-						s.logger.Info("Resolved agent ID to target IP via DNS",
-							zap.String("agent_id", agentID),
-							zap.String("resolved_ip", ip))
-						return ip
-					}
-				}
+					zap.String("resolved_ip", ip))
+				return ip
 			}
 		}
 	}
 
 	// Strategy 6: First existing host with concrete IP not yet claimed by another agent
 	for _, h := range scanResult.Hosts {
-		if !isConcreteHostIP(h.IP) || claimedIPs[h.IP] {
+		if dns.uncertain || !isConcreteHostIP(h.IP) || claimedIPs[h.IP] {
 			continue
 		}
 		s.logger.Info("Using first unclaimed discovered host for agent",
@@ -1473,7 +1618,7 @@ func (s *Server) resolveAgentHostIP(agentID, agentHostname, agentPrimaryIP strin
 
 	// Strategy 7: First concrete single-IP target not yet claimed
 	for _, target := range scanResult.Targets {
-		if !isConcreteHostIP(target) || claimedIPs[target] {
+		if dns.uncertain || !isConcreteHostIP(target) || claimedIPs[target] {
 			continue
 		}
 		s.logger.Info("Using first unclaimed concrete scan target for agent",
@@ -1493,7 +1638,8 @@ func (s *Server) resolveAgentHostIP(agentID, agentHostname, agentPrimaryIP strin
 	s.logger.Warn("Could not resolve agent to a concrete host IP; skipping host/vuln merge for this result",
 		zap.String("agent_id", agentID),
 		zap.String("hostname", agentHostname),
-		zap.String("primary_ip", agentPrimaryIP))
+		zap.String("primary_ip", agentPrimaryIP),
+		zap.Bool("dns_gave_no_answer", dns.uncertain))
 	return ""
 }
 
@@ -1522,123 +1668,6 @@ func appendAgentVulnerabilitiesDeduped(
 		added++
 	}
 	return existing, added
-}
-
-// mergeAgentScanResults merges agent scan results into the unified currentScan ValKey key
-func (s *Server) mergeAgentScanResults(agentID, scanID string, result *pb.CommandResult) {
-	if result == nil || agentID == "" || scanID == "" {
-		s.logger.Warn("Cannot merge agent scan results without result, agent ID, and scan ID")
-		return
-	}
-	if s.valkeyClient == nil {
-		s.logger.Warn("Cannot merge agent scan results: ValKey client not available")
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	// Parse the agent's scan output FIRST (before reading currentScan)
-	// The output is JSON from the template scan command
-	var agentOutput AgentScanOutputEntry
-	var matchedVulns []goapistore.VulnerabilitySummary
-	agentHostname := ""
-	agentPrimaryIP := ""
-
-	if result.Output != "" {
-		// Debug: log first 500 chars of agent output for verification
-		outputPreview := result.Output
-		if len(outputPreview) > 500 {
-			outputPreview = outputPreview[:500] + "...(truncated)"
-		}
-		s.logger.Info("Agent scan raw output preview",
-			zap.String("agent_id", agentID),
-			zap.String("scan_id", scanID),
-			zap.Int("output_length", len(result.Output)),
-			zap.String("output_preview", outputPreview))
-
-		if err := json.Unmarshal([]byte(result.Output), &agentOutput); err != nil {
-			s.logger.Warn("Failed to parse agent scan output as JSON, trying to extract embedded JSON",
-				zap.Error(err),
-				zap.Int("output_length", len(result.Output)))
-			// Output might be wrapped or have extra text; best effort
-		}
-
-		// Extract the agent's hostname and primary IP from summary
-		if agentOutput.Summary != nil {
-			if agentOutput.Summary.Host != "" {
-				agentHostname = agentOutput.Summary.Host
-			}
-			if agentOutput.Summary.PrimaryIP != "" {
-				agentPrimaryIP = agentOutput.Summary.PrimaryIP
-			}
-		}
-
-		// Convert matched template results to vulnerability entries
-		for _, tmplResult := range agentOutput.Results {
-			if !tmplResult.Matched {
-				continue
-			}
-
-			// Use the host from the result if available
-			if tmplResult.Host != "" && agentHostname == "" {
-				agentHostname = tmplResult.Host
-			}
-
-			vulnID := tmplResult.VulnerabilityID
-			if vulnID == "" {
-				vulnID = tmplResult.TemplateID
-			}
-
-			title := tmplResult.TemplateName
-			if title == "" {
-				title = tmplResult.TemplateID
-			}
-
-			severity := tmplResult.Severity
-			if severity == "" {
-				severity = "info"
-			}
-
-			vuln := goapistore.VulnerabilitySummary{
-				ID:          vulnID,
-				Severity:    severity,
-				Title:       title,
-				Description: tmplResult.Description,
-				CVSSScore:   tmplResult.RiskScore,
-				RiskScore:   tmplResult.RiskScore,
-				ScanSource:  "agent",
-				AgentID:     agentID,
-			}
-			matchedVulns = append(matchedVulns, vuln)
-		}
-
-		s.logger.Info("Parsed agent scan output",
-			zap.Int("total_results", len(agentOutput.Results)),
-			zap.Int("matched_vulns", len(matchedVulns)),
-			zap.String("agent_hostname", agentHostname))
-	}
-
-	merged, err := s.mergeAgentScanState(ctx, valkeyScanStateStore{s.valkeyClient}, agentID, scanID,
-		result, agentHostname, agentPrimaryIP, matchedVulns)
-	if err != nil {
-		s.logger.Error("Failed to merge agent scan results", zap.String("scan_id", scanID), zap.Error(err))
-		return
-	}
-	if merged == nil {
-		return
-	}
-
-	// Publish the projection only after the authoritative CAS succeeds. It has
-	// its own CAS so concurrent agent callbacks cannot lose each other's results.
-	if err := updateAgentScanProjection(ctx, valkeyScanStateStore{s.valkeyClient}, scanID, merged.metadata, merged.dispatching); err != nil {
-		s.logger.Error("Failed to update agent scan status", zap.String("scan_id", scanID), zap.Error(err))
-	}
-	s.logger.Info("Successfully merged agent scan results into currentScan",
-		zap.String("scan_id", scanID),
-		zap.String("agent_id", agentID),
-		zap.Int("vulnerabilities_added", merged.vulnsAdded),
-		zap.String("host_ip", merged.hostIP))
 }
 
 // base64Decode decodes a base64-encoded string
